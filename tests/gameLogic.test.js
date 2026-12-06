@@ -109,7 +109,7 @@ test('export then import restores progress', () => withDb(async (db) => {
   await completeQuest(db, q.id);
   const backup = JSON.stringify(await exportData(db));
   const b = JSON.parse(backup);
-  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 3, 1]);
+  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 3, 1]); // backup format unchanged by local DB v4
   const q2 = await quest(db, { type: 'main', effortTier: 'major' });
   await completeQuest(db, q2.id);
   eq((await getState(db)).profile.totalXp, 60);
@@ -179,10 +179,10 @@ async function withLegacy(version, profileExtra, questExtra, fn) {
   try { await fn(db); } finally { db.close(); indexedDB.deleteDatabase(name); }
 }
 const storeNames = (db) => [...db.objectStoreNames].sort();
-const V3_STORES = ['attributes', 'completions', 'currencyLedger', 'profile', 'quests', 'redemptions', 'rewards'];
+const V4_STORES = ['attributes', 'completions', 'currencyLedger', 'profile', 'quests', 'redemptions', 'rewards', 'syncMeta', 'syncQueue'];
 
-test('fresh database is v3 with the new stores and indexes', () => withDb(async (db) => {
-  eq(db.version, 3); eq(storeNames(db), V3_STORES);
+test('fresh database is v4 with the Gold and sync stores and indexes', () => withDb(async (db) => {
+  eq(db.version, 4); eq(storeNames(db), V4_STORES);
   const tx = db.transaction(['currencyLedger', 'rewards', 'redemptions'], 'readonly');
   eq([...tx.objectStore('currencyLedger').indexNames].sort(), ['byCompletion', 'byCreatedAt', 'byRedemption', 'byTransactionKey']);
   eq([...tx.objectStore('rewards').indexNames], ['byCreatedAt']);
@@ -200,8 +200,8 @@ test('ledger transactionKey is unique at the database layer', () => withDb(async
   });
   eq(err, 'ConstraintError');
 }));
-test('v1 -> v3 migration preserves data and adds safe defaults', () => withLegacy(1, {}, {}, async (db) => {
-  eq(db.version, 3); eq(storeNames(db), V3_STORES);
+test('v1 -> v4 migration preserves data and adds safe defaults', () => withLegacy(1, {}, {}, async (db) => {
+  eq(db.version, 4); eq(storeNames(db), V4_STORES);
   const s = await getState(db);
   eq([s.profile.totalXp, s.profile.difficultyMode, s.profile.displayName], [35, 'gentle', 'Daniel']);
   eq(s.profile.weeklyTargetDays, 4);
@@ -211,9 +211,9 @@ test('v1 -> v3 migration preserves data and adds safe defaults', () => withLegac
   ok(!('goldAwarded' in s.completions[0]), 'old completions must not gain Gold');
   eq(s.currencyLedger.length, 0); eq(s.rewards.length, 0); eq(s.redemptions.length, 0);
 }));
-test('v2 -> v3 migration keeps Phase 2 values and adds Gold fields', () =>
+test('v2 -> v4 migration keeps Phase 2 values and adds Gold and sync fields', () =>
   withLegacy(2, { weeklyTargetDays: 6 }, { updatedAt: '2026-11-22T00:00:00.000Z', status: 'paused' }, async (db) => {
-    eq(db.version, 3);
+    eq(db.version, 4);
     const s = await getState(db);
     eq(s.profile.weeklyTargetDays, 6);
     eq([s.quests[0].updatedAt, s.quests[0].status, s.quests[0].isGoldEligible], ['2026-11-22T00:00:00.000Z', 'paused', true]);
@@ -902,6 +902,74 @@ test('error classification covers the common cases and hides internals', () => {
   eq(classify(new Error('Load failed')).code, 'offline');
   eq(classify(new Error('relation "x" does not exist')), { code: 'other', message: 'Something went wrong. Please try again.' });
 });
+
+// ---- Cloud sync groundwork: v4 migration details and the outbox
+const metaOf = (db, key) => new Promise((res, rej) => { const r = db.transaction('syncMeta').objectStore('syncMeta').get(key); r.onsuccess = () => res(r.result && r.result.value); r.onerror = () => rej(r.error); });
+const queueOf = (db) => new Promise((res, rej) => { const r = db.transaction('syncQueue').objectStore('syncQueue').getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+
+test('v4 migration backfills revisions and creates an empty outbox and a device id', () => withLegacy(1, {}, {}, async (db) => {
+  const s = await getState(db);
+  eq([s.profile.revision, s.quests[0].revision], [1, 0]);
+  eq((await queueOf(db)).length, 0);
+  ok(typeof (await metaOf(db, 'deviceId')) === 'string' && (await metaOf(db, 'deviceId')).length > 8, 'device id exists');
+}));
+test('every device gets one stable id', async () => {
+  const name = 'life_rpg_dev_' + Math.random().toString(36).slice(2);
+  let db = await openDatabase(name);
+  try { const a = await metaOf(db, 'deviceId'); db.close(); db = await openDatabase(name); eq(await metaOf(db, 'deviceId'), a); }
+  finally { db.close(); indexedDB.deleteDatabase(name); }
+});
+test('outbox: a completion queues completion + Gold credit + closed quest, in order, atomically', () => withDb(async (db) => {
+  const q = await quest(db, { type: 'main', effortTier: 'standard' });
+  await completeQuest(db, q.id);
+  const ops = await queueOf(db);
+  eq(ops.map((o) => o.type), ['quest.upsert', 'completion.add', 'ledger.add']);   // create (coalesced with close) first
+  eq(ops[0].payload.status, 'completed'); eq(ops[0].payload.base_revision, 0);
+  eq([ops[1].payload.xp_awarded, ops[2].payload.amount, ops[2].payload.related_completion_id], [10, 10, ops[1].payload.id]);
+  ok(ops.every((o) => o.status === 'pending' && typeof o.opId === 'string'), 'pending with op ids');
+}));
+test('outbox: failed gameplay writes queue nothing', () => withDb(async (db) => {
+  const q = await quest(db, { type: 'daily' });
+  await completeQuest(db, q.id, at(2026, 11, 26));
+  const before = (await queueOf(db)).length;
+  await rejects(completeQuest(db, q.id, at(2026, 11, 26, 20)), 'DuplicateCompletionError');
+  await rejects(updateQuest(db, q.id, { title: '  ' }));
+  eq((await queueOf(db)).length, before);
+}));
+test('outbox: edits to one unsent record merge into one op that keeps its original base revision', () => withDb(async (db) => {
+  const q = await quest(db, { title: 'A' });
+  await updateQuest(db, q.id, { title: 'B' }); await updateQuest(db, q.id, { title: 'C', effortTier: 'major' });
+  await changeQuestStatus(db, q.id, 'pause');
+  const ops = (await queueOf(db)).filter((o) => o.recordKey === 'quest:' + q.id);
+  eq(ops.length, 1);
+  eq([ops[0].payload.title, ops[0].payload.xp_reward, ops[0].payload.status, ops[0].payload.base_revision], ['C', 50, 'paused', 0]);
+}));
+test('outbox: deleting a never-synced quest leaves one delete op carrying the full quest', () => withDb(async (db) => {
+  const q = await quest(db, { title: 'Gone' });
+  await deleteQuest(db, q.id);
+  const ops = (await queueOf(db)).filter((o) => o.recordKey === 'quest:' + q.id);
+  eq([ops.length, ops[0].type, ops[0].payload.title], [1, 'quest.delete', 'Gone']);
+}));
+test('outbox: settings edits merge; reward, redemption and refund ops are queued', () => withDb(async (db) => {
+  await earn(db, 'major'); // earn first: Rest mode (set below) awards no Gold
+  await setDifficultyMode(db, 'gentle'); await setWeeklyTarget(db, 6); await setDifficultyMode(db, 'rest');
+  const r = await reward(db, { goldCost: 30 });
+  const red = await redeemReward(db, r.id);
+  await refundRedemption(db, red.id);
+  const ops = await queueOf(db);
+  const settings = ops.filter((o) => o.type === 'settings.update');
+  eq([settings.length, settings[0].payload.difficulty_mode, settings[0].payload.weekly_target_days, settings[0].payload.base_revision], [1, 'rest', 6, 1]);
+  const types = ops.map((o) => o.type);
+  ok(types.indexOf('reward.upsert') < types.indexOf('redemption.add') && types.indexOf('redemption.add') < types.indexOf('redemption.refund'), 'dependencies queued in order');
+  eq(types.filter((t) => t === 'ledger.add').length, 3);
+}));
+test('outbox: an import clears unsent ops and flags a snapshot upload', () => withDb(async (db) => {
+  const q = await quest(db, { type: 'main' }); await completeQuest(db, q.id);
+  const text = JSON.stringify(await exportData(db));
+  await importData(db, text);
+  eq([(await queueOf(db)).length, await metaOf(db, 'snapshotPending')], [0, true]);
+  ok(typeof (await metaOf(db, 'deviceId')) === 'string', 'device id survives an import');
+}));
 
 // ---- Runner
 const list = document.getElementById('results');
