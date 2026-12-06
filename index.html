@@ -7,7 +7,7 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header class="top"><h1>Life RPG</h1></header>
+<header class="top"><h1>Life RPG <span id="sync-pill" class="pill" hidden></span></h1></header>
 <main>
   <section id="screen-home" class="screen"></section>
   <section id="screen-rewards" class="screen" hidden></section>
@@ -70,6 +70,14 @@
       <button type="submit" class="primary" id="auth-submit">Sign in</button>
     </div>
     <div class="actions" id="auth-links"></div>
+  </form>
+</dialog>
+
+<dialog id="choice-dialog">
+  <form method="dialog">
+    <h3 id="choice-title"></h3>
+    <p id="choice-body"></p>
+    <div class="stack" id="choice-options"></div>
   </form>
 </dialog>
 
