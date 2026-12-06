@@ -2,27 +2,36 @@
 import { openDatabase, getState, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
 import { levelFromXp, localDayKey, goldAwardFor } from './gameLogic.js';
 import { createAuth } from './auth.js';
+import { createSync, describeLink } from './sync.js';
+import { createCloud } from './cloudDb.js';
 import * as ui from './ui.js';
 
 let db;
 // SEAM: tests may provide a fake Supabase loader; in production this is always undefined.
 const auth = createAuth({ load: globalThis.__LIFE_RPG_SUPABASE_LOADER__ || undefined, redirectTo: location.origin + location.pathname });
 let authMode = 'signin', authBusy = false;
+let sync = null, setupBusy = false, setupDeclined = false;
+const syncUi = { status: 'signed_out', detail: '', attention: null };
 const inFlight = new Set();
 const state = { screen: 'home', filter: 'all', showAnyway: false, expanded: new Set(), editId: null, editRewardId: null, data: null };
 const $ = (id) => document.getElementById(id);
 
-async function refresh() {
+async function reload() {   // re-read local data and redraw (used after sync brings changes in)
   state.data = await getState(db);
   ui.setAttributeOptions(state.data.attributes);
   render();
 }
+async function refresh() {  // after a local change: redraw, then let the sync engine pick it up
+  await reload();
+  if (sync) sync.onLocalChange();
+}
 function render() {
-  const s = { ...state.data, now: new Date(), account: auth.getState() };
+  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi };
+  ui.renderSyncPill(syncUi.status, auth.getState().status);
   ui.renderHome(s, { filter: state.filter, showAnyway: state.showAnyway, expanded: state.expanded,
     onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest });
   ui.renderRewards(s, { onNewReward, onEditReward, onArchiveReward, onRestoreReward, onRedeem, onRefund });
-  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth });
+  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice });
   ui.showScreen(state.screen);
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { ui.toast(e.message || 'Something went wrong.', true); } };
@@ -79,6 +88,40 @@ const onDelete = guard(async (q) => {
   await refresh();
   ui.toast('Quest deleted. Your history is kept.');
 });
+
+// ---- Cloud sync (optional: gameplay never depends on it)
+const onSyncNow = () => { if (sync) sync.run(); };
+const onRetryFailed = guard(async () => { await sync.retryFailed(); });
+const onResolve = guard(async (seq, choice) => { await sync.resolveConflict(seq, choice); ui.toast(choice === 'mine' ? 'Kept this device\'s version.' : 'Using the cloud version.'); });
+const onDismissNotice = guard(async (id) => { await sync.dismissNotice(id); syncUi.attention = await sync.attention(); render(); });
+const onSetupSync = () => { setupDeclined = false; startSetup(); };
+
+function downloadText(text, filename) {
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: filename });
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+// First sign-in on this device: the player decides what happens; nothing is uploaded or replaced silently.
+async function startSetup() {
+  if (setupBusy || !sync) return;
+  setupBusy = true;
+  try {
+    const info = await sync.inspectLink();
+    const d = describeLink(info);
+    if (d.kind === 'empty') { await sync.link('start', info); await sync.run(); return; }
+    const choice = await ui.choiceDialog(d.title, d.body, d.options);
+    if (!choice || choice === 'later') { setupDeclined = true; return; }
+    if (choice === 'cancel') { await auth.signOut(); return; }
+    const r = await sync.link(choice, info);
+    if (r.backupJson) { downloadText(r.backupJson, `life-rpg-backup-before-restore-${localDayKey()}.json`); ui.toast('Your previous save was downloaded as a backup.'); }
+    await reload();
+    await sync.run();
+  } catch (e) {
+    setupDeclined = true;
+    ui.toast(e && e.code === 'offline' ? 'Could not reach the cloud. Try again when you are online.' : (e.message || 'Could not set up sync.'), true);
+  } finally { setupBusy = false; }
+}
 
 // ---- Account (optional: gameplay never depends on it)
 function onOpenAuth(mode) {
@@ -189,10 +232,12 @@ async function init() {
   auth.subscribe((a) => {
     if (state.data) render();
     if (a.status === 'recovery' && lastStatus !== 'recovery') onOpenAuth('newpassword');
+    if (sync && (a.status === 'signed_in' || a.status === 'signed_out')) { if (a.status === 'signed_in' && lastStatus !== 'signed_in') setupDeclined = false; sync.run(); }
     lastStatus = a.status;
   });
-  window.addEventListener('online', () => auth.refreshState());
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) auth.refreshState(); });
+  window.addEventListener('online', () => { auth.refreshState(); if (sync) sync.run(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { auth.refreshState(); if (sync) sync.run(); } });
+  setInterval(() => { if (!document.hidden && sync) sync.run(); }, 60000);
 
   $('reward-dialog').addEventListener('close', guard(async (e) => {
     if (e.target.returnValue !== 'ok') return;
@@ -213,7 +258,16 @@ async function init() {
     ui.toast('Backup imported.');
   }));
 
-  try { db = await openDatabase(); await refresh(); }
+  try {
+    db = await openDatabase();
+    sync = createSync({ db, auth, cloud: createCloud(() => auth.getClient()), onData: reload });
+    sync.subscribe(({ status, detail }) => {
+      syncUi.status = status; syncUi.detail = detail;
+      sync.attention().then((att) => { syncUi.attention = att; if (state.data) render(); });
+      if (status === 'needs_setup' && !setupDeclined) startSetup();
+    });
+    await refresh();
+  }
   catch (e) { ui.toast('Storage is unavailable in this browser: ' + e.message, true); }
   auth.init().catch(() => {}); // never blocks or breaks the app
 }
