@@ -1,8 +1,10 @@
 // IndexedDB wrapper: schema, seeding, atomic completion, backup/restore.
+import { questToPayload, completionToPayload, ledgerToPayload, rewardToPayload, redemptionToPayload, settingsToPayload, recordKeyOf } from './syncOps.js';
 import { EFFORT_TIERS, QUEST_TYPES, MODES, DEFAULT_ATTRIBUTES, RECURRING, periodKeyFor, xpForTier, goldAwardFor, goldBalance, validateReward } from './gameLogic.js';
 
 export const DB_NAME = 'life_rpg';
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
+export const BACKUP_SCHEMA_VERSION = 3; // backup file format (the local sync stores are not part of a backup)
 export const EXPORT_FORMAT_VERSION = 1;
 const STORES = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions'];
 
@@ -22,12 +24,12 @@ export class BackupValidationError extends Error {
   constructor(msg) { super(msg); this.name = 'BackupValidationError'; }
 }
 
-const wrap = (req) => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
-const txDone = (tx) => new Promise((res, rej) => {
+export const wrap = (req) => new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); });
+export const txDone = (tx) => new Promise((res, rej) => {
   tx.oncomplete = () => res();
   tx.onabort = () => rej(tx.error || new Error('Transaction aborted'));
 });
-const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+export const newId = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 
 export function openDatabase(name = DB_NAME) {
   return new Promise((resolve, reject) => {
@@ -59,19 +61,33 @@ export function openDatabase(name = DB_NAME) {
         d.createIndex('byRewardId', 'rewardId');
         d.createIndex('byRedeemedAt', 'redeemedAt');
       }
+      if (old < 4) { // Cloud sync: durable outbox + sync metadata (device id, link state, cursor, notices)
+        const q = db.createObjectStore('syncQueue', { keyPath: 'seq', autoIncrement: true });
+        q.createIndex('byOpId', 'opId', { unique: true });
+        q.createIndex('byRecord', 'recordKey');
+        q.createIndex('byStatus', 'status');
+        db.createObjectStore('syncMeta', { keyPath: 'key' });
+      }
       // Backfill existing rows ONCE per store (two cursors on one store would overwrite each other).
       // Old completions are never touched, so no retroactive Gold is created.
-      if (old >= 1 && old < 3) {
-        backfill('profile', (p) => (p.weeklyTargetDays === undefined ? { ...p, weeklyTargetDays: 4 } : null));
+      if (old >= 1 && old < 4) {
+        backfill('profile', (p) => {
+          const n = { ...p };
+          if (n.weeklyTargetDays === undefined) n.weeklyTargetDays = 4;
+          if (n.revision === undefined) n.revision = 1;
+          return n.weeklyTargetDays !== p.weeklyTargetDays || n.revision !== p.revision ? n : null;
+        });
         backfill('quests', (q) => {
           const n = { ...q };
           if (n.updatedAt === undefined) n.updatedAt = n.createdAt;
           if (n.isGoldEligible === undefined) n.isGoldEligible = true;
-          return n.updatedAt !== q.updatedAt || n.isGoldEligible !== q.isGoldEligible ? n : null;
+          if (n.revision === undefined) n.revision = 0;
+          return n.updatedAt !== q.updatedAt || n.isGoldEligible !== q.isGoldEligible || n.revision !== q.revision ? n : null;
         });
+        if (old >= 3) backfill('rewards', (r) => (r.revision === undefined ? { ...r, revision: 0 } : null));
       }
     };
-    req.onsuccess = () => seedIfEmpty(req.result).then(() => resolve(req.result), reject);
+    req.onsuccess = () => { req.result.onversionchange = () => req.result.close(); /* let another tab upgrade or delete */ seedIfEmpty(req.result).then(() => ensureDeviceId(req.result)).then(() => resolve(req.result), reject); };
     req.onerror = () => reject(req.error);
   });
 }
@@ -81,10 +97,38 @@ async function seedIfEmpty(db) {
   const existing = await wrap(tx.objectStore('profile').get('player_1'));
   if (!existing) {
     const now = new Date().toISOString();
-    tx.objectStore('profile').add({ id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, createdAt: now, updatedAt: now });
+    tx.objectStore('profile').add({ id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now });
     DEFAULT_ATTRIBUTES.forEach((a) => tx.objectStore('attributes').add({ ...a, totalXp: 0 }));
   }
   await txDone(tx);
+}
+
+async function ensureDeviceId(db) {
+  const tx = db.transaction('syncMeta', 'readwrite');
+  if (!(await wrap(tx.objectStore('syncMeta').get('deviceId')))) tx.objectStore('syncMeta').put({ key: 'deviceId', value: newId() });
+  await txDone(tx);
+}
+
+// Outbox: queue one sync operation INSIDE the caller's transaction, so a change and its sync record commit or fail together.
+// Edits to the same record while still unsent are coalesced into the one pending op (keeping its original base revision).
+export function enqueueOp(tx, type, payload) {
+  const q = tx.objectStore('syncQueue');
+  const recordKey = recordKeyOf(type, payload);
+  const add = () => q.add({ opId: newId(), type, payload, recordKey, status: 'pending', attempts: 0, createdAt: new Date().toISOString() });
+  if (!recordKey) return add();
+  let target = null;
+  const req = q.index('byRecord').openCursor(IDBKeyRange.only(recordKey));
+  req.onsuccess = () => {
+    const c = req.result;
+    if (c) { if (c.value.status === 'pending') target = c.value; c.continue(); return; }
+    if (!target) return add();
+    // Merge into the still-unsent op by writing it back under its own key (a moved cursor cannot be updated).
+    if (type === 'quest.delete' || type === 'quest.upsert' || type === 'reward.upsert') {
+      q.put({ ...target, type, payload: { ...payload, base_revision: target.payload.base_revision } });
+    } else if (type === 'settings.update') {
+      q.put({ ...target, payload: { ...target.payload, ...payload, base_revision: target.payload.base_revision } });
+    } else add();
+  };
 }
 
 export async function getState(db) {
@@ -99,11 +143,12 @@ export async function createQuest(db, { title, finishCondition = '', type, effor
   if (!title) throw new Error('Title is required.');
   if (!QUEST_TYPES[type]) throw new Error('Unknown quest type.');
   const xpReward = xpForTier(effortTier);
-  const tx = db.transaction(['attributes', 'quests'], 'readwrite');
+  const tx = db.transaction(['attributes', 'quests', 'syncQueue'], 'readwrite');
   if (!(await wrap(tx.objectStore('attributes').get(attributeId)))) { tx.abort(); throw new Error('Unknown attribute.'); }
   const quest = { id: newId(), title, finishCondition: (finishCondition || '').trim(), type, effortTier, attributeId, xpReward, status: 'active', isGoldEligible: !!isGoldEligible, createdAt: new Date().toISOString() };
-  quest.updatedAt = quest.createdAt;
+  quest.updatedAt = quest.createdAt; quest.revision = 0;
   tx.objectStore('quests').add(quest);
+  enqueueOp(tx, 'quest.upsert', questToPayload(quest, 0));
   await txDone(tx);
   return quest;
 }
@@ -116,7 +161,7 @@ export async function updateQuest(db, id, f) {
   if (has('title') && !String(f.title).trim()) throw new Error('Title is required.');
   if (has('type') && !QUEST_TYPES[f.type]) throw new Error('Unknown quest type.');
   if (has('effortTier')) xpForTier(f.effortTier);
-  const tx = db.transaction(['attributes', 'quests'], 'readwrite');
+  const tx = db.transaction(['attributes', 'quests', 'syncQueue'], 'readwrite');
   const q = await wrap(tx.objectStore('quests').get(id));
   if (!q) abortWith(tx, 'Quest not found.');
   if (has('attributeId') && !(await wrap(tx.objectStore('attributes').get(f.attributeId)))) abortWith(tx, 'Unknown attribute.');
@@ -129,6 +174,7 @@ export async function updateQuest(db, id, f) {
   if (has('isGoldEligible')) next.isGoldEligible = !!f.isGoldEligible;
   if (RECURRING.has(next.type) && next.status === 'completed') next.status = 'active'; // recurring quests are never "completed"
   tx.objectStore('quests').put(next);
+  enqueueOp(tx, 'quest.upsert', questToPayload(next, q.revision || 0));
   await txDone(tx);
   return next;
 }
@@ -137,7 +183,7 @@ export async function updateQuest(db, id, f) {
 export async function changeQuestStatus(db, id, action) {
   const from = { pause: ['active'], resume: ['paused'], archive: ['active', 'paused', 'completed'], restore: ['archived'] }[action];
   if (!from) throw new Error('Unknown quest action.');
-  const tx = db.transaction(['quests', 'completions'], 'readwrite');
+  const tx = db.transaction(['quests', 'completions', 'syncQueue'], 'readwrite');
   const q = await wrap(tx.objectStore('quests').get(id));
   if (!q) abortWith(tx, 'Quest not found.');
   if (!from.includes(q.status)) abortWith(tx, `Cannot ${action} a ${q.status} quest.`);
@@ -145,25 +191,30 @@ export async function changeQuestStatus(db, id, action) {
   if (action === 'restore' && !RECURRING.has(q.type) && await wrap(tx.objectStore('completions').index('byQuestPeriod').get([id, 'once']))) {
     status = 'completed'; // a one-time quest that was already finished must not become completable again
   }
-  tx.objectStore('quests').put({ ...q, status, updatedAt: new Date().toISOString() });
+  const moved = { ...q, status, updatedAt: new Date().toISOString() };
+  tx.objectStore('quests').put(moved);
+  enqueueOp(tx, 'quest.upsert', questToPayload(moved, q.revision || 0));
   await txDone(tx);
   return status;
 }
 
 // Permanent delete: removes ONLY the quest definition. Completions, XP and ledger rows stay (they keep questId + title snapshot).
 export async function deleteQuest(db, id) {
-  const tx = db.transaction('quests', 'readwrite');
-  if (!(await wrap(tx.objectStore('quests').get(id)))) abortWith(tx, 'Quest not found.');
+  const tx = db.transaction(['quests', 'syncQueue'], 'readwrite');
+  const q = await wrap(tx.objectStore('quests').get(id));
+  if (!q) abortWith(tx, 'Quest not found.');
   tx.objectStore('quests').delete(id);
+  enqueueOp(tx, 'quest.delete', questToPayload(q, q.revision || 0));   // a tombstone for other devices; history is never deleted
   await txDone(tx);
 }
 
 export async function setWeeklyTarget(db, days) {
   if (!Number.isInteger(days) || days < 1 || days > 7) throw new Error('Weekly target must be a whole number from 1 to 7.');
-  const tx = db.transaction('profile', 'readwrite');
+  const tx = db.transaction(['profile', 'syncQueue'], 'readwrite');
   const p = await wrap(tx.objectStore('profile').get('player_1'));
   p.weeklyTargetDays = days; p.updatedAt = new Date().toISOString();
   tx.objectStore('profile').put(p);
+  enqueueOp(tx, 'settings.update', settingsToPayload({ weekly_target_days: days }, p.revision ?? 1));
   await txDone(tx);
 }
 
@@ -173,7 +224,7 @@ export async function setWeeklyTarget(db, days) {
 // (or Gold without its completion).
 export function completeQuest(db, questId, now = new Date()) {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['quests', 'completions', 'profile', 'attributes', 'currencyLedger'], 'readwrite');
+    const tx = db.transaction(['quests', 'completions', 'profile', 'attributes', 'currencyLedger', 'syncQueue'], 'readwrite');
     let outcome, failure;
     tx.oncomplete = () => resolve(outcome);
     tx.onabort = () => reject(failure || tx.error || new Error('Transaction aborted'));
@@ -195,6 +246,7 @@ export function completeQuest(db, questId, now = new Date()) {
         const add = tx.objectStore('completions').add(completion);
         failOn(add);
         add.onsuccess = () => {
+          enqueueOp(tx, 'completion.add', completionToPayload(completion));
           profile.totalXp += completion.xpAwarded; profile.updatedAt = at;
           tx.objectStore('profile').put(profile);
           tx.objectStore('attributes').get(quest.attributeId).onsuccess = (ae) => {
@@ -203,12 +255,18 @@ export function completeQuest(db, questId, now = new Date()) {
             tx.objectStore('attributes').put(a);
           };
           if (gold > 0) {
-            failOn(tx.objectStore('currencyLedger').add({
+            const credit = {
               id: newId(), amount: gold, reason: `Quest completed: ${quest.title}`, relatedCompletionId: completion.id,
               relatedRedemptionId: null, createdAt: at, transactionKey: `completion:${questId}:${periodKey}`,
-            }));
+            };
+            failOn(tx.objectStore('currencyLedger').add(credit));
+            enqueueOp(tx, 'ledger.add', ledgerToPayload(credit));
           }
-          if (!RECURRING.has(quest.type)) tx.objectStore('quests').put({ ...quest, status: 'completed' });
+          if (!RECURRING.has(quest.type)) {
+            const closed = { ...quest, status: 'completed', updatedAt: at };
+            tx.objectStore('quests').put(closed);
+            enqueueOp(tx, 'quest.upsert', questToPayload(closed, quest.revision || 0));
+          }
           outcome = completion;
         };
       };
@@ -236,29 +294,32 @@ async function inTx(db, stores, fn) {
 export async function createReward(db, input) {
   const clean = validateReward(input);
   const now = new Date().toISOString();
-  const reward = { id: newId(), ...clean, isActive: true, createdAt: now, updatedAt: now };
-  await inTx(db, 'rewards', (tx) => { tx.objectStore('rewards').add(reward); });
+  const reward = { id: newId(), ...clean, isActive: true, createdAt: now, updatedAt: now, revision: 0 };
+  await inTx(db, ['rewards', 'syncQueue'], (tx) => { tx.objectStore('rewards').add(reward); enqueueOp(tx, 'reward.upsert', rewardToPayload(reward, 0)); });
   return reward;
 }
 
 // Editing changes the shop listing only. Past redemptions keep their own title and amount snapshots.
 export function updateReward(db, id, fields) {
-  return inTx(db, 'rewards', async (tx) => {
+  return inTx(db, ['rewards', 'syncQueue'], async (tx) => {
     const r = await wrap(tx.objectStore('rewards').get(id));
     if (!r) throw new Error('Reward not found.');
     const clean = validateReward({ title: fields.title ?? r.title, description: fields.description ?? r.description, goldCost: fields.goldCost ?? r.goldCost });
     const next = { ...r, ...clean, updatedAt: new Date().toISOString() };
     tx.objectStore('rewards').put(next);
+    enqueueOp(tx, 'reward.upsert', rewardToPayload(next, r.revision || 0));
     return next;
   });
 }
 
 // Archive = isActive false; restore = isActive true. Rewards are never deleted (redemptions reference them).
 export function setRewardActive(db, id, isActive) {
-  return inTx(db, 'rewards', async (tx) => {
+  return inTx(db, ['rewards', 'syncQueue'], async (tx) => {
     const r = await wrap(tx.objectStore('rewards').get(id));
     if (!r) throw new Error('Reward not found.');
-    tx.objectStore('rewards').put({ ...r, isActive: !!isActive, updatedAt: new Date().toISOString() });
+    const flipped = { ...r, isActive: !!isActive, updatedAt: new Date().toISOString() };
+    tx.objectStore('rewards').put(flipped);
+    enqueueOp(tx, 'reward.upsert', rewardToPayload(flipped, r.revision || 0));
   });
 }
 
@@ -267,7 +328,7 @@ const mapConstraint = (e, Err) => (e && e.name === 'ConstraintError' ? new Err()
 // requestId makes a retry/double-tap idempotent: the same id can only ever be processed once.
 export async function redeemReward(db, rewardId, { now = new Date(), requestId } = {}) {
   try {
-    return await inTx(db, ['rewards', 'redemptions', 'currencyLedger'], async (tx) => {
+    return await inTx(db, ['rewards', 'redemptions', 'currencyLedger', 'syncQueue'], async (tx) => {
       const reward = await wrap(tx.objectStore('rewards').get(rewardId));
       if (!reward) throw new Error('Reward not found.');
       if (!reward.isActive) throw new Error('This reward is archived. Restore it to redeem.');
@@ -275,11 +336,14 @@ export async function redeemReward(db, rewardId, { now = new Date(), requestId }
       if (balance < reward.goldCost) throw new InsufficientGoldError(balance, reward.goldCost);
       const at = now.toISOString();
       const redemption = { id: requestId || newId(), rewardId, rewardTitleSnapshot: reward.title, goldSpent: reward.goldCost, status: 'redeemed', redeemedAt: at };
-      tx.objectStore('redemptions').add(redemption);
-      tx.objectStore('currencyLedger').add({
+      const debit = {
         id: newId(), amount: -reward.goldCost, reason: `Redeemed: ${reward.title}`, relatedCompletionId: null,
         relatedRedemptionId: redemption.id, createdAt: at, transactionKey: `redeem:${redemption.id}`,
-      });
+      };
+      tx.objectStore('redemptions').add(redemption);
+      tx.objectStore('currencyLedger').add(debit);
+      enqueueOp(tx, 'redemption.add', redemptionToPayload(redemption));
+      enqueueOp(tx, 'ledger.add', ledgerToPayload(debit));
       return redemption;
     });
   } catch (e) { throw mapConstraint(e, DuplicateRedemptionError); }
@@ -288,17 +352,20 @@ export async function redeemReward(db, rewardId, { now = new Date(), requestId }
 // Refund = a NEW positive ledger entry + status change. The original debit is never edited or deleted.
 export async function refundRedemption(db, redemptionId, now = new Date()) {
   try {
-    return await inTx(db, ['redemptions', 'currencyLedger'], async (tx) => {
+    return await inTx(db, ['redemptions', 'currencyLedger', 'syncQueue'], async (tx) => {
       const r = await wrap(tx.objectStore('redemptions').get(redemptionId));
       if (!r) throw new Error('Redemption not found.');
       if (r.status !== 'redeemed') throw new AlreadyRefundedError();
       const at = now.toISOString();
-      tx.objectStore('currencyLedger').add({
+      const credit = {
         id: newId(), amount: r.goldSpent, reason: `Refund: ${r.rewardTitleSnapshot}`, relatedCompletionId: null,
         relatedRedemptionId: r.id, createdAt: at, transactionKey: `refund:${r.id}`,
-      });
+      };
+      tx.objectStore('currencyLedger').add(credit);
       const next = { ...r, status: 'refunded', refundedAt: at };
       tx.objectStore('redemptions').put(next);
+      enqueueOp(tx, 'redemption.refund', { id: r.id, refunded_at: at });
+      enqueueOp(tx, 'ledger.add', ledgerToPayload(credit));
       return next;
     });
   } catch (e) { throw mapConstraint(e, AlreadyRefundedError); }
@@ -306,17 +373,18 @@ export async function refundRedemption(db, redemptionId, now = new Date()) {
 
 export async function setDifficultyMode(db, mode) {
   if (!MODES.includes(mode)) throw new Error('Unknown mode.');
-  const tx = db.transaction('profile', 'readwrite');
+  const tx = db.transaction(['profile', 'syncQueue'], 'readwrite');
   const p = await wrap(tx.objectStore('profile').get('player_1'));
   p.difficultyMode = mode; p.updatedAt = new Date().toISOString();
   tx.objectStore('profile').put(p);
+  enqueueOp(tx, 'settings.update', settingsToPayload({ difficulty_mode: mode }, p.revision ?? 1));
   await txDone(tx);
 }
 
 export async function exportData(db) {
   const s = await getState(db);
   return {
-    app: 'life-rpg', schemaVersion: DB_VERSION, exportFormatVersion: EXPORT_FORMAT_VERSION, exportedAt: new Date().toISOString(),
+    app: 'life-rpg', schemaVersion: BACKUP_SCHEMA_VERSION, exportFormatVersion: EXPORT_FORMAT_VERSION, exportedAt: new Date().toISOString(),
     data: { profile: [s.profile], attributes: s.attributes, quests: s.quests, completions: s.completions,
       currencyLedger: s.currencyLedger, rewards: s.rewards, redemptions: s.redemptions },
   };
@@ -328,11 +396,11 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function upgradeBackup(b) {
   const d = b.data, fill = (list, defaults) => list.map((r) => (isObj(r) ? { ...defaults(r), ...r } : r));
   return {
-    profile: fill(d.profile, () => ({ weeklyTargetDays: 4 })),
+    profile: fill(d.profile, () => ({ weeklyTargetDays: 4, revision: 1 })),
     attributes: d.attributes,
-    quests: fill(d.quests, (q) => ({ isGoldEligible: true, updatedAt: q.createdAt })),
+    quests: fill(d.quests, (q) => ({ isGoldEligible: true, updatedAt: q.createdAt, revision: 0 })),
     completions: d.completions,
-    currencyLedger: d.currencyLedger ?? [], rewards: d.rewards ?? [], redemptions: d.redemptions ?? [],
+    currencyLedger: d.currencyLedger ?? [], rewards: fill(d.rewards ?? [], () => ({ revision: 0 })), redemptions: d.redemptions ?? [],
   };
 }
 
@@ -425,12 +493,15 @@ export function validateBackup(b) {
 
 // Clear + refill every store inside ONE transaction. Any failure aborts and rolls everything back.
 export function restoreInTransaction(db, data) {
-  const tx = db.transaction(STORES, 'readwrite');
+  const tx = db.transaction([...STORES, 'syncQueue', 'syncMeta'], 'readwrite');
   for (const s of STORES) {
     const store = tx.objectStore(s);
     store.clear();
     data[s].forEach((row) => store.add(row));
   }
+  // The old unsent changes described the replaced data. Flag the new data so the next sync uploads it as a snapshot.
+  tx.objectStore('syncQueue').clear();
+  tx.objectStore('syncMeta').put({ key: 'snapshotPending', value: true });
   return txDone(tx);
 }
 
