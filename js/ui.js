@@ -133,7 +133,7 @@ export function renderProfile(s, h) {
   const attrName = Object.fromEntries(s.attributes.map((a) => [a.id, a.name]));
   const history = [...s.completions].sort((a, b) => b.completedAt.localeCompare(a.completedAt));
   root.replaceChildren(
-    ...accountNodes(s.account, h),
+    ...accountNodes(s.account, h, s.sync),
     el('h2', {}, 'Mode'),
     el('div', { class: 'modes' }, MODES.map((m) =>
       el('button', { 'aria-pressed': String(s.profile.difficultyMode === m), onclick: () => h.onMode(m) }, MODE_LABEL(m)))),
@@ -201,7 +201,7 @@ export function renderRewards(s, h) {
 
 const ACCOUNT_NOTE = 'Optional. Life RPG works fully without an account.';
 
-function accountNodes(a, h) {
+function accountNodes(a, h, sync) {
   const acct = a || { status: 'loading', message: '' };
   const body = [];
   if (acct.status === 'loading') body.push(el('p', { class: 'sub' }, 'Checking account...'));
@@ -209,14 +209,14 @@ function accountNodes(a, h) {
   else if (acct.status === 'signed_in') {
     body.push(el('p', {}, el('b', {}, 'Signed in'), ` as ${acct.user.email}`));
     if (acct.expired) body.push(el('p', { class: 'sub' }, 'Your session has expired. Reconnect to the internet and reopen the app to continue.'));
-    body.push(el('p', { class: 'sub' }, 'Cloud sync is not active yet. It arrives in the next update.'));
+    body.push(...syncNodes(sync, h));
     body.push(el('div', { class: 'actions' }, act('Sign out', h.onSignOut)));
   } else if (acct.status === 'recovery') {
     body.push(el('p', {}, 'Set a new password to finish recovering your account.'));
     body.push(el('div', { class: 'actions' }, act('Set new password', () => h.onOpenAuth('newpassword'))));
   } else {
     if (acct.message) body.push(el('p', { class: 'sub' }, acct.message));
-    body.push(el('p', { class: 'sub' }, `${ACCOUNT_NOTE} Sign in to back up your progress to the cloud (sync arrives in the next update).`));
+    body.push(el('p', { class: 'sub' }, `${ACCOUNT_NOTE} Sign in to back up your progress to the cloud and use it on your other devices.`));
     body.push(el('div', { class: 'actions' }, act('Sign in', () => h.onOpenAuth('signin')), act('Create account', () => h.onOpenAuth('signup'))));
   }
   return [el('h2', {}, 'Account'), el('div', { class: 'acct' }, ...body)];
@@ -247,4 +247,59 @@ export function setAuthMessage(text, isError = false) {
   const p = $('#auth-msg');
   p.textContent = text;
   p.className = isError ? 'err' : '';
+}
+
+const SYNC_TEXT = {
+  synced: 'Synced. Your progress is backed up.',
+  syncing: 'Syncing...',
+  offline: 'Offline. Changes are saved on this device and will sync when you are back online.',
+  failed: 'Sync failed.',
+  conflict: 'A change was made on two devices. Choose which to keep below.',
+  needs_setup: 'Sync is not set up on this device yet.',
+  reset_detected: 'Your account was reset on another device. Sync is paused on this device.',
+  signed_out: '',
+};
+const SYNC_PILL = { synced: ['Synced', 'ok'], syncing: ['Syncing', 'warn'], offline: ['Offline', ''], failed: ['Sync failed', 'bad'], conflict: ['Conflict', 'warn'], needs_setup: ['Set up sync', 'warn'], reset_detected: ['Paused', 'bad'] };
+
+export function renderSyncPill(syncStatus, authStatus) {
+  const p = $('#sync-pill');
+  const show = authStatus === 'signed_in' && SYNC_PILL[syncStatus];
+  p.hidden = !show;
+  if (show) { p.textContent = SYNC_PILL[syncStatus][0]; p.className = 'pill ' + SYNC_PILL[syncStatus][1]; }
+}
+
+function syncNodes(sync, h) {
+  if (!sync) return [];
+  const out = [el('p', {}, el('b', {}, 'Cloud sync: '), SYNC_TEXT[sync.status] || '')];
+  if (sync.status === 'failed' && sync.detail) out.push(el('p', { class: 'sub' }, sync.detail));
+  const a = sync.attention;
+  if (a && a.pending > 0 && sync.status !== 'synced') out.push(el('p', { class: 'sub' }, `${a.pending} change${a.pending === 1 ? '' : 's'} waiting to sync.`));
+  const acts = [];
+  if (sync.status === 'needs_setup') acts.push(act('Set up sync', h.onSetupSync, 'primary'));
+  else acts.push(act('Sync now', h.onSyncNow));
+  if (a && a.failed.length) acts.push(act('Retry failed changes', h.onRetryFailed));
+  out.push(el('div', { class: 'actions' }, ...acts));
+  if (a) {
+    const label = (o) => (o.type.startsWith('settings') ? 'Your settings' : `"${(o.payload && o.payload.title) || 'An item'}"`);
+    for (const c of a.conflicts) {
+      out.push(el('div', { class: 'attn' }, el('p', {}, `${label(c)} was changed on two devices.`),
+        el('div', { class: 'actions' }, act('Keep this device\'s version', () => h.onResolve(c.seq, 'mine')), act('Use the cloud version', () => h.onResolve(c.seq, 'theirs')))));
+    }
+    for (const f of a.failed) out.push(el('div', { class: 'attn' }, el('p', {}, `Could not sync ${label(f)}: ${f.message || 'rejected by the server'}.`)));
+    for (const n of a.notices) out.push(el('div', { class: 'attn' }, el('p', {}, n.text), el('div', { class: 'actions' }, act('Dismiss', () => h.onDismissNotice(n.id)))));
+  }
+  return out;
+}
+
+// Generic multi-button dialog. Resolves with the chosen option id, or null if dismissed.
+export function choiceDialog(title, body, options) {
+  const d = $('#choice-dialog');
+  $('#choice-title').textContent = title;
+  $('#choice-body').textContent = body;
+  $('#choice-options').replaceChildren(...options.map((o) => el('button', { type: 'submit', value: o.id, class: o.primary ? 'primary' : '' }, o.label)));
+  return new Promise((res) => {
+    d.addEventListener('close', () => res(d.returnValue || null), { once: true });
+    d.returnValue = '';
+    d.showModal();
+  });
 }
