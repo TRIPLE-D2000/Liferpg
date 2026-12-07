@@ -2,7 +2,7 @@
 import { openDatabase, getState, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
 import { levelFromXp, localDayKey, goldAwardFor } from './gameLogic.js';
 import { createAuth } from './auth.js';
-import { createSync, describeLink } from './sync.js';
+import { createSync, describeLink, ResetError } from './sync.js';
 import { createCloud } from './cloudDb.js';
 import * as ui from './ui.js';
 
@@ -10,7 +10,7 @@ let db;
 // SEAM: tests may provide a fake Supabase loader; in production this is always undefined.
 const auth = createAuth({ load: globalThis.__LIFE_RPG_SUPABASE_LOADER__ || undefined, redirectTo: location.origin + location.pathname });
 let authMode = 'signin', authBusy = false;
-let sync = null, setupBusy = false, setupDeclined = false;
+let sync = null, setupBusy = false, setupDeclined = false, resetBusy = false;
 const syncUi = { status: 'signed_out', detail: '', attention: null };
 const inFlight = new Set();
 const state = { screen: 'home', filter: 'all', showAnyway: false, expanded: new Set(), editId: null, editRewardId: null, data: null };
@@ -31,7 +31,7 @@ function render() {
   ui.renderHome(s, { filter: state.filter, showAnyway: state.showAnyway, expanded: state.expanded,
     onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest });
   ui.renderRewards(s, { onNewReward, onEditReward, onArchiveReward, onRestoreReward, onRedeem, onRefund });
-  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice });
+  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup });
   ui.showScreen(state.screen);
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { ui.toast(e.message || 'Something went wrong.', true); } };
@@ -121,6 +121,44 @@ async function startSetup() {
     setupDeclined = true;
     ui.toast(e && e.code === 'offline' ? 'Could not reach the cloud. Try again when you are online.' : (e.message || 'Could not set up sync.'), true);
   } finally { setupBusy = false; }
+}
+
+// ---- Reset Account (two-step confirmation)
+function onResetAccount() {
+  ui.configureResetDialog({ signedIn: auth.getState().status === 'signed_in' });
+  $('reset-dialog').showModal();
+}
+const onDownloadStaleBackup = guard(async () => {
+  const att = await sync.attention();
+  if (att.staleBackup) downloadText(att.staleBackup.json, `life-rpg-backup-before-reset-${localDayKey()}.json`);
+});
+const onDiscardStaleBackup = guard(async () => {
+  if (!(await ui.confirmDialog('Discard this backup?', 'It will be permanently removed from this device. Download it first if you might want it.', 'Discard'))) return;
+  await sync.discardStaleBackup();
+  syncUi.attention = await sync.attention();
+  render();
+});
+async function submitReset(e) {
+  e.preventDefault();
+  const typed = $('reset-form').elements.confirm.value;
+  if (resetBusy || typed !== 'RESET') return;
+  resetBusy = true; $('reset-confirm').disabled = true; ui.setResetMessage('Resetting...');
+  try {
+    const r = await sync.resetAccount({ confirmation: typed });
+    if (r.status === 'stale') {
+      ui.setResetMessage('Your account changed on another device since this device last synced, so nothing was reset. Let it sync, check your progress, then try again.', true);
+      sync.run();
+      return;
+    }
+    $('reset-dialog').close();
+    state.screen = 'home'; state.filter = 'all'; state.showAnyway = false; state.expanded = new Set();
+    await reload();
+    ui.toast('Your account was reset. Fresh start!');
+    sync.run();
+  } catch (err) {
+    ui.setResetMessage(err.message || 'Could not reset.', true);
+    if (err instanceof ResetError && err.code === 'local_cleanup') sync.completePendingReset().then(reload).catch(() => {});
+  } finally { resetBusy = false; $('reset-confirm').disabled = $('reset-form').elements.confirm.value !== 'RESET'; }
 }
 
 // ---- Account (optional: gameplay never depends on it)
@@ -226,6 +264,11 @@ async function init() {
     else { await createQuest(db, fields); await refresh(); ui.toast('Quest created.'); }
   }));
 
+  $('reset-form').addEventListener('submit', submitReset);
+  $('reset-form').elements.confirm.addEventListener('input', (e) => { $('reset-confirm').disabled = resetBusy || e.target.value !== 'RESET'; });
+  $('reset-backup').addEventListener('click', async () => { await onExport(); ui.setResetBackupNote('Backup downloaded. You can continue.'); });
+  $('reset-continue').addEventListener('click', () => ui.showResetStep2());
+  for (const id of ['reset-cancel', 'reset-cancel2']) $(id).addEventListener('click', () => $('reset-dialog').close());
   $('auth-form').addEventListener('submit', submitAuth);
   $('auth-cancel').addEventListener('click', () => $('auth-dialog').close());
   let lastStatus = null;
@@ -266,6 +309,7 @@ async function init() {
       sync.attention().then((att) => { syncUi.attention = att; if (state.data) render(); });
       if (status === 'needs_setup' && !setupDeclined) startSetup();
     });
+    await sync.completePendingReset().catch(() => {});   // finish a reset that was interrupted last time
     await refresh();
   }
   catch (e) { ui.toast('Storage is unavailable in this browser: ' + e.message, true); }
