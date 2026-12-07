@@ -81,6 +81,42 @@
   </form>
 </dialog>
 
+<dialog id="reset-dialog">
+  <form id="reset-form" novalidate>
+    <div id="reset-step1">
+      <h3>Reset your account?</h3>
+      <p>This erases your Life RPG progress <span id="reset-scope">on this device</span>:</p>
+      <ul class="plain">
+        <li>XP and levels</li>
+        <li>Attributes and progression</li>
+        <li>Quests and completion history</li>
+        <li>Gold balance and transaction history</li>
+        <li>Rewards and redemption history</li>
+        <li>Cosmetics you own and have equipped</li>
+        <li>Gameplay settings (mode and weekly target)</li>
+      </ul>
+      <p class="sub" id="reset-login-note">Your login stays. This cannot be undone.</p>
+      <p id="reset-backup-note" class="sub" role="status"></p>
+      <div class="stack">
+        <button type="button" id="reset-backup">Download a backup first</button>
+        <button type="button" id="reset-continue" class="danger">Continue</button>
+        <button type="button" id="reset-cancel">Cancel</button>
+      </div>
+    </div>
+    <div id="reset-step2" hidden>
+      <h3>Type RESET to confirm</h3>
+      <label>Type <b>RESET</b> in capital letters to erase your progress
+        <input name="confirm" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      </label>
+      <p id="reset-msg" role="status"></p>
+      <div class="stack">
+        <button type="submit" id="reset-confirm" class="danger" disabled>Reset my account</button>
+        <button type="button" id="reset-cancel2">Cancel</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
 <input type="file" id="import-file" accept="application/json,.json" hidden>
 <script type="module" src="js/app.js"></script>
 </body>
