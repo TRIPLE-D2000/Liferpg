@@ -93,3 +93,10 @@ select.inline{background:#101722;border:1px solid var(--line);border-radius:8px;
 
 .acct .actions{margin-top:8px}
 .acct .actions.sep{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
+
+.danger-zone{border-color:var(--danger)}
+ul.plain{margin:8px 0 8px 18px;padding:0}
+ul.plain li{margin:2px 0}
+#reset-msg{min-height:1.4em;margin:6px 0 0;font-size:.9rem;color:var(--ok)}
+#reset-msg.err{color:var(--danger)}
+#reset-dialog button.danger{background:transparent}
