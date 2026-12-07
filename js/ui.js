@@ -145,6 +145,8 @@ export function renderProfile(s, h) {
     el('div', { class: 'data-actions' },
       el('button', { onclick: h.onExport }, 'Export JSON'),
       el('button', { onclick: h.onImport }, 'Import JSON')),
+    ...staleBackupNodes(s.sync, h),
+    ...resetNodes(h),
     el('h2', {}, 'Completion history'),
     history.length
       ? el('ul', { class: 'log' }, history.map((c) => el('li', {},
@@ -303,3 +305,38 @@ export function choiceDialog(title, body, options) {
     d.showModal();
   });
 }
+
+function staleBackupNodes(sync, h) {
+  const b = sync && sync.attention && sync.attention.staleBackup;
+  if (!b) return [];
+  return [el('div', { class: 'attn' },
+    el('p', {}, `A backup of the progress this device held before your account was reset on another device (${formatLocal(b.at)}).`),
+    el('div', { class: 'actions' }, act('Download it', h.onDownloadStaleBackup), act('Discard it', h.onDiscardStaleBackup)))];
+}
+
+function resetNodes(h) {
+  return [
+    el('h2', {}, 'Account management'),
+    el('div', { class: 'acct danger-zone' },
+      el('p', {}, el('b', {}, 'Reset Account')),
+      el('p', { class: 'sub' }, 'Erases your Life RPG progress and starts fresh. Your login stays, so you will not need to register again. This is different from signing out, and it does not delete your account.'),
+      el('div', { class: 'actions' }, act('Reset Account...', h.onResetAccount, 'danger'))),
+  ];
+}
+
+export function configureResetDialog({ signedIn }) {
+  const f = $('#reset-form');
+  f.reset();
+  $('#reset-step1').hidden = false; $('#reset-step2').hidden = true;
+  $('#reset-scope').textContent = signedIn ? 'on this device and in your cloud account' : 'on this device';
+  $('#reset-login-note').textContent = signedIn
+    ? 'Your login stays. Your other devices are cleared too the next time they sync, and can never bring old progress back. This cannot be undone.'
+    : 'This cannot be undone.';
+  $('#reset-backup-note').textContent = '';
+  setResetMessage('');
+  $('#reset-confirm').disabled = true;
+}
+
+export function showResetStep2() { $('#reset-step1').hidden = true; $('#reset-step2').hidden = false; $('#reset-form').elements.confirm.focus(); }
+export function setResetMessage(text, isError = false) { const p = $('#reset-msg'); p.textContent = text; p.className = isError ? 'err' : ''; }
+export function setResetBackupNote(text) { $('#reset-backup-note').textContent = text; }
