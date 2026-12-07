@@ -4,7 +4,7 @@
 import { wrap, txDone, newId, getState, exportData } from './db.js';
 import { questFromRow, rewardFromRow, completionFromRow, ledgerFromRow, redemptionFromRow, settingsFromRow,
   questToPayload, rewardToPayload, completionToPayload, ledgerToPayload, redemptionToPayload } from './syncOps.js';
-import { goldBalance } from './gameLogic.js';
+import { goldBalance, DEFAULT_ATTRIBUTES } from './gameLogic.js';
 
 const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions'];
 const BLOCKING = ['pending', 'inflight', 'conflict'];
@@ -74,8 +74,13 @@ export function describeLink({ foreign, cloud, local }) {
   return { kind: 'both', title: 'Progress found on both sides', body: `This device has ${local.completions} completions and your account has ${cloud.completions}. Merging keeps everything from both; nothing is overwritten and each completion is counted once. Or use the cloud copy only (this device's save is downloaded as a backup first).`, options: [{ id: 'merge', label: 'Merge both (recommended)', primary: true }, { id: 'cloud', label: 'Use cloud progress only' }, { id: 'later', label: 'Not now' }] };
 }
 
-export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 1500 }) {
-  let status = 'signed_out', detail = '', running = false, again = false, timer = null;
+export class ResetError extends Error {
+  constructor(code, message) { super(message); this.name = 'ResetError'; this.code = code; }
+}
+
+// hooks: test-only seams (e.g. simulate a crash between the cloud reset and the local wipe).
+export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 1500, hooks = {} }) {
+  let status = 'signed_out', detail = '', running = false, again = false, timer = null, resetting = false;
   const listeners = new Set();
   const set = (st, d = '') => { status = st; detail = d; listeners.forEach((f) => f({ status, detail })); };
   const queue = () => db.transaction('syncQueue').objectStore('syncQueue');
@@ -213,7 +218,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
       const m = await getMeta(db);
       const gen = await ensureGeneration(m);
       const r = await cloud.pull(gen, m.cursor || 0, 500);
-      if (r.status === 'stale_generation') { set('reset_detected', 'Your account was reset on another device.'); return { stale: true, changed }; }
+      if (r.status === 'stale_generation') return { stale: true, changed, generation: r.generation };
       if (await applyChanges(r.changes)) changed = true;
       await setMeta(db, { cursor: r.cursor, lastSyncAt: new Date().toISOString() });
       if (!r.has_more) break;
@@ -230,7 +235,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
       let res;
       try { res = await cloud.push(m.deviceId, await ensureGeneration(m), batch.map((o) => ({ op_id: o.opId, type: o.type, payload: o.payload }))); }
       catch (e) { await restorePending(batch.map((b) => b.seq)); throw e; }   // outcome unknown: the same op ids are retried safely
-      if (res.status === 'stale_generation') { await restorePending(batch.map((b) => b.seq)); set('reset_detected', 'Your account was reset on another device.'); return { stale: true, changed }; }
+      if (res.status === 'stale_generation') { await restorePending(batch.map((b) => b.seq)); return { stale: true, changed, generation: res.generation }; }
       const byId = new Map(res.results.map((x) => [x.op_id, x]));
       for (const op of batch) { const r = byId.get(op.opId); if (await handleResult(op, r)) { changed = true; repull = true; } else if (r && r.status !== 'applied' && r.status !== 'duplicate') repull = true; }
     }
@@ -248,6 +253,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   }
 
   async function run() {
+    if (resetting) return status;
     if (running) { again = true; return status; }
     running = true;
     try {
@@ -258,6 +264,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
         try { user = await auth.requireUser(); }
         catch (e) { set(e.code === 'unavailable' ? 'offline' : 'signed_out'); return status; }
         let m = await getMeta(db);
+        if (m.pendingWipe) { await completePendingReset(); m = await getMeta(db); }
         if (m.linkedUserId !== user.id) { set('needs_setup'); return status; }
         if (m.snapshotPending) {   // a backup was imported: upload it (safe: deterministic op ids)
           const tx = db.transaction(['syncQueue', 'syncMeta'], 'readwrite');
@@ -266,10 +273,11 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
           await txDone(tx);
         }
         await restoreInflight();
-        const a = await pullAll(); if (a.stale) return status;
-        const b = await pushAll(); if (b.stale) return status;
-        const c = await pullAll();
-        if (c.stale) return status;
+        // A newer reset generation means the account was reset elsewhere: this device's old data (and any queued
+        // changes from before the reset) must never be uploaded. Clear it, keep a backup, then sync fresh.
+        const a = await pullAll(); if (a.stale) { await adoptReset(a.generation); again = true; continue; }
+        const b = await pushAll(); if (b.stale) { await adoptReset(b.generation); again = true; continue; }
+        const c = await pullAll(); if (c.stale) { await adoptReset(c.generation); again = true; continue; }
         await settle();
         if (a.changed || b.changed || c.changed) onData();
       } while (again);
@@ -333,7 +341,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   async function attention() {
     const ops = await allOps(), m = await getMeta(db);
     return { conflicts: ops.filter((o) => o.status === 'conflict'), failed: ops.filter((o) => o.status === 'failed'),
-      rejected: ops.filter((o) => o.status === 'rejected'), notices: m.notices || [], pending: ops.filter((o) => o.status === 'pending' || o.status === 'inflight').length };
+      rejected: ops.filter((o) => o.status === 'rejected'), notices: m.notices || [], staleBackup: m.staleBackup || null, pending: ops.filter((o) => o.status === 'pending' || o.status === 'inflight').length };
   }
   async function dismissNotice(id) { const m = await getMeta(db); await setMeta(db, { notices: (m.notices || []).filter((n) => n.id !== id) }); }
   async function retryFailed() {
@@ -360,7 +368,82 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     return run();
   }
 
+  // ---- Reset Account ------------------------------------------------------------------------------------
+  // Replaces every local gameplay record with a fresh default save. One transaction: it either completes or changes nothing.
+  async function wipeLocal(generation, { linkedUserId = null, staleBackup = null } = {}) {
+    const tx = db.transaction([...DATA, 'syncQueue', 'syncMeta'], 'readwrite');
+    for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'attributes', 'profile']) tx.objectStore(n).clear();
+    const now = new Date().toISOString();
+    tx.objectStore('profile').add({ id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now });
+    DEFAULT_ATTRIBUTES.forEach((a) => tx.objectStore('attributes').add({ ...a, totalXp: 0 }));
+    const meta = tx.objectStore('syncMeta');
+    const next = { generation, cursor: 0, snapshotPending: false, notices: [] };
+    if (linkedUserId) next.linkedUserId = linkedUserId;
+    for (const [key, value] of Object.entries(next)) meta.put({ key, value });
+    meta.delete('pendingWipe'); meta.delete('lastLocalBackup');
+    if (staleBackup) meta.put({ key: 'staleBackup', value: staleBackup }); else meta.delete('staleBackup');
+    await txDone(tx);
+  }
+
+  // Another device reset the account. Keep a backup of what was here, clear this device, and carry on with the new generation.
+  async function adoptReset(generation) {
+    const m = await getMeta(db);
+    const s = await getState(db);
+    const hadData = s.quests.length + s.completions.length + s.rewards.length + s.currencyLedger.length > 0;
+    await wipeLocal(generation, { linkedUserId: m.linkedUserId, staleBackup: hadData ? { at: new Date().toISOString(), json: JSON.stringify(await exportData(db)) } : null });
+    const tx = db.transaction('syncMeta', 'readwrite');
+    await addNotice(tx, hadData
+      ? 'Your account was reset on another device, so this device was cleared to match. A backup of what was here is saved under Profile, Data backup.'
+      : 'Your account was reset on another device, so this device was refreshed to match.');
+    await txDone(tx);
+    onData();
+  }
+
+  // Finishes a reset whose cloud step succeeded but whose local wipe was interrupted (e.g. the app was closed).
+  async function completePendingReset() {
+    const m = await getMeta(db);
+    if (!m.pendingWipe) return false;
+    await wipeLocal(m.pendingWipe.generation, { linkedUserId: m.pendingWipe.userId });
+    onData();
+    return true;
+  }
+
+  async function resetAccount({ confirmation } = {}) {
+    if (confirmation !== 'RESET') throw new ResetError('confirmation', 'Type RESET exactly to confirm.');
+    if (resetting) throw new ResetError('busy', 'A reset is already in progress.');
+    resetting = true; clearTimeout(timer);
+    try {
+      for (let i = 0; i < 100 && running; i++) await new Promise((r) => setTimeout(r, 50));   // let an in-flight sync finish
+      const m = await getMeta(db);
+      let user = null;
+      try { user = await auth.requireUser(); }
+      catch (e) {   // an account is linked to this device: it must be verified, or the cloud copy would bring everything back
+        if (m.linkedUserId) throw new ResetError(e.code === 'unauthorized' ? 'signin' : 'offline', e.code === 'unauthorized' ? 'Sign in to reset your account, so your other devices cannot bring old progress back.' : 'Reconnect to the internet to reset your account, so your other devices cannot bring old progress back.');
+      }
+      if (!user) { await wipeLocal(null, {}); return { status: 'ok', scope: 'local' }; }   // never linked: nothing in the cloud to reset
+      const gen = await ensureGeneration(m).catch((e) => { throw isOffline(e) ? new ResetError('offline', 'Reconnect to the internet to reset your account.') : e; });
+      let r;
+      try { r = await cloud.reset(gen); }
+      catch (e) {   // the cloud step failed: nothing was erased anywhere
+        if (isOffline(e)) throw new ResetError('offline', 'Could not reach the cloud, so nothing was reset. Your progress is untouched.');
+        if (isAuthProblem(e)) throw new ResetError('signin', 'Sign in again to reset your account. Nothing was reset.');
+        throw e;
+      }
+      if (r.status === 'stale_generation') return { status: 'stale', generation: r.generation };   // changed elsewhere since this device last synced
+      await setMeta(db, { pendingWipe: { generation: r.generation, userId: user.id } });         // survives a crash between the two steps
+      try {
+        if (hooks.beforeLocalWipe) await hooks.beforeLocalWipe();
+        await wipeLocal(r.generation, { linkedUserId: user.id });
+      } catch (e) { throw new ResetError('local_cleanup', 'Your cloud account was reset, but clearing this device was interrupted. It will finish automatically when you reopen the app.'); }
+      return { status: 'ok', scope: 'cloud', generation: r.generation };
+    } finally { resetting = false; }
+  }
+  async function discardStaleBackup() {
+    const tx = db.transaction('syncMeta', 'readwrite'); tx.objectStore('syncMeta').delete('staleBackup'); await txDone(tx);
+  }
+
   return {
+    resetAccount, completePendingReset, discardStaleBackup,
     getStatus: () => ({ status, detail }),
     subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     run, inspectLink, link, attention, dismissNotice, retryFailed, resolveConflict, goldBalance: async () => goldBalance((await getState(db)).currencyLedger),
