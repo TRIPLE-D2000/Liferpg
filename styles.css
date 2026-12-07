@@ -90,3 +90,6 @@ select.inline{background:#101722;border:1px solid var(--line);border-radius:8px;
 .stack button{width:100%;text-align:center}
 .attn{border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px}
 .attn p{margin:0 0 8px}
+
+.acct .actions{margin-top:8px}
+.acct .actions.sep{margin-top:18px;padding-top:14px;border-top:1px solid var(--line)}
