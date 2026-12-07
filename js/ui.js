@@ -210,7 +210,7 @@ function accountNodes(a, h, sync) {
     body.push(el('p', {}, el('b', {}, 'Signed in'), ` as ${acct.user.email}`));
     if (acct.expired) body.push(el('p', { class: 'sub' }, 'Your session has expired. Reconnect to the internet and reopen the app to continue.'));
     body.push(...syncNodes(sync, h));
-    body.push(el('div', { class: 'actions' }, act('Sign out', h.onSignOut)));
+    body.push(el('div', { class: 'actions sep' }, act('Sign out', h.onSignOut)));   // separated from the sync buttons so they are not mis-tapped
   } else if (acct.status === 'recovery') {
     body.push(el('p', {}, 'Set a new password to finish recovering your account.'));
     body.push(el('div', { class: 'actions' }, act('Set new password', () => h.onOpenAuth('newpassword'))));
