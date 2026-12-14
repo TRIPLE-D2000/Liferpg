@@ -1,7 +1,8 @@
 // Zero-dependency test runner. Serve the project over http (not file://) and open tests/test.html.
 import { EFFORT_TIERS, xpForTier, xpForLevel, levelFromXp, localDayKey, localWeekKey, periodKeyFor, prepareBoard, weekDays, weeklyConsistency, GOLD_BY_TIER, goldForTier, goldAwardFor, goldBalance, validateReward, buildHistory } from '../js/gameLogic.js';
 import { createAuth, classify } from '../js/auth.js';
-import { openDatabase, getState, createQuest, completeQuest, updateQuest, changeQuestStatus, deleteQuest, setWeeklyTarget, setDifficultyMode, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, InsufficientGoldError, DuplicateRedemptionError, AlreadyRefundedError, exportData, importData, restoreInTransaction, DuplicateCompletionError, BackupValidationError } from '../js/db.js';
+import { CATALOG, CATEGORIES, SLOTS, itemById, appearanceFor } from '../js/cosmetics.js';
+import { openDatabase, getState, purchaseCosmetic, equipCosmetic, createQuest, completeQuest, updateQuest, changeQuestStatus, deleteQuest, setWeeklyTarget, setDifficultyMode, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, InsufficientGoldError, DuplicateRedemptionError, AlreadyRefundedError, exportData, importData, restoreInTransaction, DuplicateCompletionError, BackupValidationError } from '../js/db.js';
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -109,7 +110,7 @@ test('export then import restores progress', () => withDb(async (db) => {
   await completeQuest(db, q.id);
   const backup = JSON.stringify(await exportData(db));
   const b = JSON.parse(backup);
-  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 3, 1]); // backup format unchanged by local DB v4
+  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 4, 1]); // backup format 4 adds cosmetics (older formats still import)
   const q2 = await quest(db, { type: 'main', effortTier: 'major' });
   await completeQuest(db, q2.id);
   eq((await getState(db)).profile.totalXp, 60);
@@ -179,10 +180,10 @@ async function withLegacy(version, profileExtra, questExtra, fn) {
   try { await fn(db); } finally { db.close(); indexedDB.deleteDatabase(name); }
 }
 const storeNames = (db) => [...db.objectStoreNames].sort();
-const V4_STORES = ['attributes', 'completions', 'currencyLedger', 'profile', 'quests', 'redemptions', 'rewards', 'syncMeta', 'syncQueue'];
+const V5_STORES = ['attributes', 'completions', 'cosmeticOwnership', 'currencyLedger', 'equippedCosmetics', 'profile', 'quests', 'redemptions', 'rewards', 'syncMeta', 'syncQueue'];
 
-test('fresh database is v4 with the Gold and sync stores and indexes', () => withDb(async (db) => {
-  eq(db.version, 4); eq(storeNames(db), V4_STORES);
+test('fresh database is v5 with the Gold, sync and cosmetics stores and indexes', () => withDb(async (db) => {
+  eq(db.version, 5); eq(storeNames(db), V5_STORES);
   const tx = db.transaction(['currencyLedger', 'rewards', 'redemptions'], 'readonly');
   eq([...tx.objectStore('currencyLedger').indexNames].sort(), ['byCompletion', 'byCreatedAt', 'byRedemption', 'byTransactionKey']);
   eq([...tx.objectStore('rewards').indexNames], ['byCreatedAt']);
@@ -200,8 +201,8 @@ test('ledger transactionKey is unique at the database layer', () => withDb(async
   });
   eq(err, 'ConstraintError');
 }));
-test('v1 -> v4 migration preserves data and adds safe defaults', () => withLegacy(1, {}, {}, async (db) => {
-  eq(db.version, 4); eq(storeNames(db), V4_STORES);
+test('v1 -> v5 migration preserves data and adds safe defaults', () => withLegacy(1, {}, {}, async (db) => {
+  eq(db.version, 5); eq(storeNames(db), V5_STORES);
   const s = await getState(db);
   eq([s.profile.totalXp, s.profile.difficultyMode, s.profile.displayName], [35, 'gentle', 'Daniel']);
   eq(s.profile.weeklyTargetDays, 4);
@@ -211,9 +212,9 @@ test('v1 -> v4 migration preserves data and adds safe defaults', () => withLegac
   ok(!('goldAwarded' in s.completions[0]), 'old completions must not gain Gold');
   eq(s.currencyLedger.length, 0); eq(s.rewards.length, 0); eq(s.redemptions.length, 0);
 }));
-test('v2 -> v4 migration keeps Phase 2 values and adds Gold and sync fields', () =>
+test('v2 -> v5 migration keeps Phase 2 values and adds Gold, sync and cosmetics fields', () =>
   withLegacy(2, { weeklyTargetDays: 6 }, { updatedAt: '2026-11-22T00:00:00.000Z', status: 'paused' }, async (db) => {
-    eq(db.version, 4);
+    eq(db.version, 5);
     const s = await getState(db);
     eq(s.profile.weeklyTargetDays, 6);
     eq([s.quests[0].updatedAt, s.quests[0].status, s.quests[0].isGoldEligible], ['2026-11-22T00:00:00.000Z', 'paused', true]);
@@ -264,7 +265,7 @@ test('v3 backup restores ledger, rewards, redemptions and the derived balance', 
   eq([s.rewards.length, s.redemptions.length, s.currencyLedger.length], [1, 1, 2]);
   eq(sumLedger(s), 20);
   const again = JSON.parse(JSON.stringify(await exportData(db)));
-  eq([again.schemaVersion, again.data.currencyLedger.length], [3, 2]);
+  eq([again.schemaVersion, again.data.currencyLedger.length], [4, 2]);
 }));
 test('completions whose quest was deleted are valid history', () => withDb(async (db) => {
   const d = baseData(); d.quests = [];
@@ -969,6 +970,135 @@ test('outbox: an import clears unsent ops and flags a snapshot upload', () => wi
   await importData(db, text);
   eq([(await queueOf(db)).length, await metaOf(db, 'snapshotPending')], [0, true]);
   ok(typeof (await metaOf(db, 'deviceId')) === 'string', 'device id survives an import');
+}));
+
+// ---- Cosmetics: catalogue, purchase, equip, appearance, backups
+const fund = async (db, n) => { for (let i = 0; i < n; i++) await earn(db, 'major'); };   // n x 50 Gold
+const queueTypes = async (db) => (await queueOf(db)).map((o) => o.type);
+
+test('catalogue: 10-15 items, unique ids, valid slots, whole positive prices, purely visual fields', () => {
+  ok(CATALOG.length >= 10 && CATALOG.length <= 15, 'a manageable collection: ' + CATALOG.length);
+  eq(new Set(CATALOG.map((i) => i.id)).size, CATALOG.length);
+  const visualOnly = new Set(['id', 'name', 'category', 'slot', 'price', 'description', 'css', 'size', 'vars', 'className', 'emoji', 'text', 'kind']);
+  for (const i of CATALOG) {
+    ok(CATEGORIES.some((c) => c.id === i.category), i.id + ' category');
+    ok(SLOTS[i.slot], i.id + ' slot');
+    ok(Number.isInteger(i.price) && i.price > 0, i.id + ' price');
+    for (const k of Object.keys(i)) ok(visualOnly.has(k), `${i.id} has a non-visual field "${k}"`);
+  }
+  for (const c of CATEGORIES) ok(CATALOG.some((i) => i.category === c.id), c.id + ' has items');
+  eq(itemById('nope'), null);
+});
+test('appearance applies only owned, correctly slotted items', () => {
+  const a = appearanceFor([{ slot: 'theme', itemId: 'theme-dusk' }, { slot: 'wallpaper', itemId: 'wall-stars' }, { slot: 'badge', itemId: 'badge-star' },
+    { slot: 'title', itemId: 'badge-star' }, { slot: 'frame', itemId: null }, { slot: 'fx_complete', itemId: 'fx-confetti' }], ['theme-dusk', 'badge-star', 'fx-confetti']);
+  eq([a.themeVars['--bg'], a.wallpaper, a.badge, a.title, a.frame, a.hasIdentity, a.fx.complete], ['#1c1830', null, '\u2B50', null, null, true, 'confetti']);
+  const none = appearanceFor([], []);
+  eq([none.themeVars, none.wallpaper, none.hasIdentity, none.fx], [null, null, false, { levelup: null, complete: null, sound: null }]);
+  eq(appearanceFor([{ slot: 'theme', itemId: 'theme-dusk' }], []).themeVars, null, 'not owned (e.g. after a reset): default look');
+});
+test('purchase debits Gold and grants the item together, linked to the ledger', () => withDb(async (db) => {
+  await fund(db, 2);
+  const own = await purchaseCosmetic(db, 'wall-stars', { now: at(2026, 11, 26) });
+  eq([own.itemId, own.pricePaid, own.source], ['wall-stars', 100, 'gold']);
+  const s = await getState(db);
+  eq([goldBalance(s.currencyLedger), s.cosmeticOwnership.length], [0, 1]);
+  const debit = s.currencyLedger.find((l) => l.relatedCosmeticId);
+  eq([debit.amount, debit.transactionKey, debit.reason], [-100, 'cosmetic:wall-stars', 'Purchased: Starfield']);
+}));
+test('purchase: not enough Gold, unknown item and repeat purchase change nothing', () => withDb(async (db) => {
+  await earn(db, 'standard');                                   // 10 Gold
+  const before = JSON.stringify(await getState(db));
+  await rejects(purchaseCosmetic(db, 'badge-star'), 'InsufficientGoldError');
+  await rejects(purchaseCosmetic(db, 'nope'));
+  eq(JSON.stringify(await getState(db)), before);
+  await fund(db, 2);
+  await purchaseCosmetic(db, 'badge-star');
+  const owned = JSON.stringify((await getState(db)).cosmeticOwnership);
+  await rejects(purchaseCosmetic(db, 'badge-star'), 'AlreadyOwnedError');
+  eq([await bal(db), JSON.stringify((await getState(db)).cosmeticOwnership)], [70, owned]);   // 110 - 40, charged once
+}));
+test('purchase: a double tap (simultaneous requests) charges once and grants once', () => withDb(async (db) => {
+  await fund(db, 2);
+  const res = await Promise.allSettled([purchaseCosmetic(db, 'fx-confetti'), purchaseCosmetic(db, 'fx-confetti'), purchaseCosmetic(db, 'fx-confetti')]);
+  eq(res.filter((r) => r.status === 'fulfilled').length, 1);
+  ok(res.filter((r) => r.status === 'rejected').every((r) => r.reason.name === 'AlreadyOwnedError'), 'others refused');
+  const s = await getState(db);
+  eq([s.cosmeticOwnership.length, s.currencyLedger.filter((l) => l.relatedCosmeticId).length, await bal(db)], [1, 1, 10]);
+}));
+test('a ledger transaction-key collision stops the whole purchase (no item without its charge)', () => withDb(async (db) => {
+  await fund(db, 2);
+  await rawLedgerAdd(db, { id: 'blocker', amount: 1, reason: 'x', relatedCompletionId: null, relatedRedemptionId: null, createdAt: T, transactionKey: 'cosmetic:fx-chime' });
+  await rejects(purchaseCosmetic(db, 'fx-chime'));
+  eq([(await getState(db)).cosmeticOwnership.length, await bal(db)], [0, 101]);
+}));
+test('purchases work in Rest mode (spending is not earning), and the balance stays derived from the ledger', () => withDb(async (db) => {
+  await fund(db, 1); await setDifficultyMode(db, 'rest');
+  await purchaseCosmetic(db, 'badge-flame');
+  eq(await bal(db), 10);
+  ok(!Object.keys((await getState(db)).profile).some((k) => /gold|balance/i.test(k)), 'no stored balance');
+}));
+test('owning and equipping cosmetics never changes XP or Gold earned', () => withDb(async (db) => {
+  const a = await completeQuest(db, (await quest(db, { type: 'side', effortTier: 'standard', title: 'A' })).id);
+  await fund(db, 8);
+  for (const id of ['theme-dusk', 'wall-sunrise', 'fx-confetti', 'badge-star']) { await purchaseCosmetic(db, id); await equipCosmetic(db, itemById(id).slot, id); }
+  const b = await completeQuest(db, (await quest(db, { type: 'side', effortTier: 'standard', title: 'B' })).id);
+  eq([a.xpAwarded, a.goldAwarded], [b.xpAwarded, b.goldAwarded]);
+  eq([b.xpAwarded, b.goldAwarded], [10, 10]);
+}));
+test('equip: only owned items, only in their own slot; replace, unequip, and it persists', async () => {
+  const name = 'life_rpg_eq_' + Math.random().toString(36).slice(2);
+  let db = await openDatabase(name);
+  try {
+    await fund(db, 6);
+    await rejects(equipCosmetic(db, 'theme', 'theme-dusk'), 'NotOwnedError');
+    await purchaseCosmetic(db, 'theme-dusk'); await purchaseCosmetic(db, 'theme-forest');
+    await rejects(equipCosmetic(db, 'wallpaper', 'theme-dusk'));
+    await rejects(equipCosmetic(db, 'nope', 'theme-dusk'));
+    await equipCosmetic(db, 'theme', 'theme-dusk'); await equipCosmetic(db, 'theme', 'theme-forest');
+    db.close(); db = await openDatabase(name);
+    eq((await getState(db)).equippedCosmetics.map((e) => [e.slot, e.itemId]), [['theme', 'theme-forest']]);
+    const queued = (await queueOf(db)).length;
+    await equipCosmetic(db, 'theme', 'theme-forest');                 // already equipped: nothing to do
+    eq((await queueOf(db)).length, queued);
+    await equipCosmetic(db, 'theme', null);
+    eq((await getState(db)).equippedCosmetics[0].itemId, null);
+    await equipCosmetic(db, 'badge', null);                           // unequipping an empty slot is a no-op
+    eq((await getState(db)).equippedCosmetics.length, 1);
+    eq(appearanceFor((await getState(db)).equippedCosmetics, ['theme-dusk', 'theme-forest']).themeVars, null, 'unequipped = default look');
+  } finally { db.close(); indexedDB.deleteDatabase(name); }
+});
+test('outbox: one atomic purchase op (carrying the ledger id), and equip edits merge', () => withDb(async (db) => {
+  await fund(db, 6);
+  await purchaseCosmetic(db, 'theme-dusk'); await purchaseCosmetic(db, 'theme-forest');
+  await equipCosmetic(db, 'theme', 'theme-dusk'); await equipCosmetic(db, 'theme', 'theme-forest');
+  const ops = await queueOf(db);
+  const buys = ops.filter((o) => o.type === 'cosmetic.purchase'), ledger = (await getState(db)).currencyLedger;
+  eq(buys.map((o) => o.payload.item_id), ['theme-dusk', 'theme-forest']);
+  for (const b of buys) eq(ledger.find((l) => l.relatedCosmeticId === b.payload.item_id).id, b.payload.ledger_id, 'each purchase op carries its own ledger row');
+  eq(ops.filter((o) => o.type === 'ledger.add' && o.payload.related_cosmetic_id).length, 0, 'no separate Gold op: it travels with the purchase');
+  const eqOps = ops.filter((o) => o.type === 'cosmetic.equip');
+  eq([eqOps.length, eqOps[0].payload.item_id, eqOps[0].payload.base_revision], [1, 'theme-forest', 0]);
+}));
+test('backup keeps cosmetics; tampered cosmetic data is rejected; older backups import with none', () => withDb(async (db) => {
+  await fund(db, 2); await purchaseCosmetic(db, 'wall-stars'); await equipCosmetic(db, 'wallpaper', 'wall-stars');
+  const good = await exportData(db); const text = JSON.stringify(good);
+  await importData(db, text);
+  const s = await getState(db);
+  eq([s.cosmeticOwnership.map((o) => o.itemId), s.equippedCosmetics.map((e) => e.itemId), await bal(db)], [['wall-stars'], ['wall-stars'], 0]);
+  const clone = () => JSON.parse(text);
+  const notOwned = clone(); notOwned.data.equippedCosmetics.push({ slot: 'theme', itemId: 'theme-dusk', revision: 1, updatedAt: T });
+  const noDebit = clone(); noDebit.data.currencyLedger = noDebit.data.currencyLedger.filter((l) => !l.relatedCosmeticId);
+  const orphanDebit = clone(); orphanDebit.data.cosmeticOwnership = [];  orphanDebit.data.equippedCosmetics = [];
+  const dupe = clone(); dupe.data.cosmeticOwnership.push({ ...dupe.data.cosmeticOwnership[0] });
+  const badSource = clone(); badSource.data.cosmeticOwnership[0].source = 'free';
+  const before = JSON.stringify(await getState(db));
+  for (const bad of [notOwned, noDebit, orphanDebit, dupe, badSource]) await rejects(importData(db, JSON.stringify(bad)), 'BackupValidationError');
+  eq(JSON.stringify(await getState(db)), before, 'rejected imports changed nothing');
+  const old = clone(); old.schemaVersion = 3; delete old.data.cosmeticOwnership; delete old.data.equippedCosmetics;
+  old.data.currencyLedger = old.data.currencyLedger.filter((l) => !l.relatedCosmeticId);
+  await importData(db, JSON.stringify(old));
+  eq([(await getState(db)).cosmeticOwnership.length, (await getState(db)).equippedCosmetics.length], [0, 0]);
 }));
 
 // ---- Runner
