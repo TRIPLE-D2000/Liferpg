@@ -1,9 +1,10 @@
 // State coordination and event wiring.
-import { openDatabase, getState, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
+import { openDatabase, getState, purchaseCosmetic, equipCosmetic, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
 import { levelFromXp, localDayKey, goldAwardFor } from './gameLogic.js';
 import { createAuth } from './auth.js';
 import { createSync, describeLink, ResetError } from './sync.js';
 import { createCloud } from './cloudDb.js';
+import { appearanceFor } from './cosmetics.js';
 import * as ui from './ui.js';
 
 let db;
@@ -13,7 +14,7 @@ let authMode = 'signin', authBusy = false;
 let sync = null, setupBusy = false, setupDeclined = false, resetBusy = false;
 const syncUi = { status: 'signed_out', detail: '', attention: null };
 const inFlight = new Set();
-const state = { screen: 'home', filter: 'all', showAnyway: false, expanded: new Set(), editId: null, editRewardId: null, data: null };
+const state = { styleCategory: 'wallpapers', look: null, screen: 'home', filter: 'all', showAnyway: false, expanded: new Set(), editId: null, editRewardId: null, data: null };
 const $ = (id) => document.getElementById(id);
 
 async function reload() {   // re-read local data and redraw (used after sync brings changes in)
@@ -26,10 +27,13 @@ async function refresh() {  // after a local change: redraw, then let the sync e
   if (sync) sync.onLocalChange();
 }
 function render() {
-  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi };
+  const look = appearanceFor(state.data.equippedCosmetics, state.data.cosmeticOwnership.map((o) => o.itemId));
+  state.look = look; ui.applyAppearance(look);
+  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi, look };
   ui.renderSyncPill(syncUi.status, auth.getState().status);
   ui.renderHome(s, { filter: state.filter, showAnyway: state.showAnyway, expanded: state.expanded,
     onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest });
+  ui.renderStyle(s, { category: state.styleCategory, onCategory, onBuy, onEquip, onUnequip });
   ui.renderRewards(s, { onNewReward, onEditReward, onArchiveReward, onRestoreReward, onRedeem, onRefund });
   ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup });
   ui.showScreen(state.screen);
@@ -54,6 +58,8 @@ const onComplete = guard(async (q) => {
   const after = levelFromXp(state.data.profile.totalXp);
   const earned = `+${done.xpAwarded} XP${done.goldAwarded ? `, +${done.goldAwarded} Gold` : ''}`;
   ui.toast(after > before ? `Level up! You reached level ${after}. ${earned}` : `${earned} earned.`);
+  const look = state.look;   // optional cosmetic effects (visual only)
+  if (look) { if (look.fx.complete) ui.playEffect(look.fx.complete); if (after > before && look.fx.levelup) ui.playEffect(look.fx.levelup); if (look.fx.sound) ui.playEffect(look.fx.sound); }
 });
 
 function openQuestDialog(q) {
@@ -88,6 +94,22 @@ const onDelete = guard(async (q) => {
   await refresh();
   ui.toast('Quest deleted. Your history is kept.');
 });
+
+// ---- Style (cosmetics)
+function onCategory(c) { state.styleCategory = c; render(); }
+const onBuy = guard(async (item, balance) => {
+  if (!(await ui.confirmDialog(`Buy ${item.name}?`, `${item.name} costs ${item.price} Gold. You have ${balance} Gold, leaving ${balance - item.price}. It is yours permanently.`, 'Buy'))) return;
+  const key = 'buy:' + item.id;
+  if (inFlight.has(key)) return;
+  inFlight.add(key);
+  try { await purchaseCosmetic(db, item.id); }
+  catch (e) { await refresh(); throw e; }   // show the database's answer, then resync the screen
+  finally { inFlight.delete(key); }
+  await refresh();
+  ui.toast(`${item.name} is yours. Equip it any time.`);
+});
+const onEquip = guard(async (item) => { await equipCosmetic(db, item.slot, item.id); await refresh(); });
+const onUnequip = guard(async (item) => { await equipCosmetic(db, item.slot, null); await refresh(); });
 
 // ---- Cloud sync (optional: gameplay never depends on it)
 const onSyncNow = () => { if (sync) sync.run(); };
