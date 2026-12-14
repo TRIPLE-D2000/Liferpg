@@ -1,18 +1,25 @@
 // IndexedDB wrapper: schema, seeding, atomic completion, backup/restore.
-import { questToPayload, completionToPayload, ledgerToPayload, rewardToPayload, redemptionToPayload, settingsToPayload, recordKeyOf } from './syncOps.js';
+import { questToPayload, completionToPayload, ledgerToPayload, rewardToPayload, redemptionToPayload, settingsToPayload, cosmeticPurchasePayload, recordKeyOf } from './syncOps.js';
+import { itemById, SLOTS } from './cosmetics.js';
 import { EFFORT_TIERS, QUEST_TYPES, MODES, DEFAULT_ATTRIBUTES, RECURRING, periodKeyFor, xpForTier, goldAwardFor, goldBalance, validateReward } from './gameLogic.js';
 
 export const DB_NAME = 'life_rpg';
-export const DB_VERSION = 4;
-export const BACKUP_SCHEMA_VERSION = 3; // backup file format (the local sync stores are not part of a backup)
+export const DB_VERSION = 5;
+export const BACKUP_SCHEMA_VERSION = 4; // backup file format (the local sync stores are not part of a backup)
 export const EXPORT_FORMAT_VERSION = 1;
-const STORES = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions'];
+const STORES = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'cosmeticOwnership', 'equippedCosmetics'];
 
 export class DuplicateCompletionError extends Error {
   constructor() { super('Already completed for this period.'); this.name = 'DuplicateCompletionError'; }
 }
 export class InsufficientGoldError extends Error {
   constructor(have, need) { super(`Not enough Gold: you have ${have}, this costs ${need}.`); this.name = 'InsufficientGoldError'; }
+}
+export class AlreadyOwnedError extends Error {
+  constructor() { super('You already own this item.'); this.name = 'AlreadyOwnedError'; }
+}
+export class NotOwnedError extends Error {
+  constructor() { super('You do not own this item yet.'); this.name = 'NotOwnedError'; }
 }
 export class DuplicateRedemptionError extends Error {
   constructor() { super('This redemption was already processed.'); this.name = 'DuplicateRedemptionError'; }
@@ -67,6 +74,10 @@ export function openDatabase(name = DB_NAME) {
         q.createIndex('byRecord', 'recordKey');
         q.createIndex('byStatus', 'status');
         db.createObjectStore('syncMeta', { keyPath: 'key' });
+      }
+      if (old < 5) { // Cosmetics: what you own, and what is equipped in each slot
+        db.createObjectStore('cosmeticOwnership', { keyPath: 'itemId' });
+        db.createObjectStore('equippedCosmetics', { keyPath: 'slot' });
       }
       // Backfill existing rows ONCE per store (two cursors on one store would overwrite each other).
       // Old completions are never touched, so no retroactive Gold is created.
@@ -123,7 +134,7 @@ export function enqueueOp(tx, type, payload) {
     if (c) { if (c.value.status === 'pending') target = c.value; c.continue(); return; }
     if (!target) return add();
     // Merge into the still-unsent op by writing it back under its own key (a moved cursor cannot be updated).
-    if (type === 'quest.delete' || type === 'quest.upsert' || type === 'reward.upsert') {
+    if (type === 'quest.delete' || type === 'quest.upsert' || type === 'reward.upsert' || type === 'cosmetic.equip') {
       q.put({ ...target, type, payload: { ...payload, base_revision: target.payload.base_revision } });
     } else if (type === 'settings.update') {
       q.put({ ...target, payload: { ...target.payload, ...payload, base_revision: target.payload.base_revision } });
@@ -133,9 +144,9 @@ export function enqueueOp(tx, type, payload) {
 
 export async function getState(db) {
   const tx = db.transaction(STORES, 'readonly');
-  const [profiles, attributes, quests, completions, currencyLedger, rewards, redemptions] =
+  const [profiles, attributes, quests, completions, currencyLedger, rewards, redemptions, cosmeticOwnership, equippedCosmetics] =
     await Promise.all(STORES.map((st) => wrap(tx.objectStore(st).getAll())));
-  return { profile: profiles[0], attributes, quests, completions, currencyLedger, rewards, redemptions };
+  return { profile: profiles[0], attributes, quests, completions, currencyLedger, rewards, redemptions, cosmeticOwnership, equippedCosmetics };
 }
 
 export async function createQuest(db, { title, finishCondition = '', type, effortTier, attributeId, isGoldEligible = true }) {
@@ -371,6 +382,46 @@ export async function refundRedemption(db, redemptionId, now = new Date()) {
   } catch (e) { throw mapConstraint(e, AlreadyRefundedError); }
 }
 
+// ---- Cosmetics -------------------------------------------------------------------------------------------
+// Buying debits Gold and grants ownership in ONE transaction. Ownership is keyed by item id and the Gold debit by a
+// unique transaction key, so a double tap or retry can never charge twice or grant twice. Items are visual only.
+export async function purchaseCosmetic(db, itemId, { now = new Date() } = {}) {
+  const item = itemById(itemId);
+  if (!item) throw new Error('Unknown item.');
+  try {
+    return await inTx(db, ['cosmeticOwnership', 'currencyLedger', 'syncQueue'], async (tx) => {
+      if (await wrap(tx.objectStore('cosmeticOwnership').get(itemId))) throw new AlreadyOwnedError();
+      const balance = goldBalance(await wrap(tx.objectStore('currencyLedger').getAll()));
+      if (balance < item.price) throw new InsufficientGoldError(balance, item.price);
+      const at = now.toISOString();
+      const debit = { id: newId(), amount: -item.price, reason: `Purchased: ${item.name}`, relatedCompletionId: null, relatedRedemptionId: null, relatedCosmeticId: itemId, createdAt: at, transactionKey: `cosmetic:${itemId}` };
+      const own = { itemId, source: 'gold', pricePaid: item.price, acquiredAt: at };
+      tx.objectStore('currencyLedger').add(debit);
+      tx.objectStore('cosmeticOwnership').add(own);
+      enqueueOp(tx, 'cosmetic.purchase', cosmeticPurchasePayload(own, debit, item));
+      return own;
+    });
+  } catch (e) { throw mapConstraint(e, AlreadyOwnedError); }
+}
+
+// Equip an owned item into its slot (itemId = null returns the slot to the default look).
+export function equipCosmetic(db, slot, itemId) {
+  return inTx(db, ['cosmeticOwnership', 'equippedCosmetics', 'syncQueue'], async (tx) => {
+    if (!SLOTS[slot]) throw new Error('Unknown slot.');
+    if (itemId) {
+      const item = itemById(itemId);
+      if (!item || item.slot !== slot) throw new Error('That item does not go in this slot.');
+      if (!(await wrap(tx.objectStore('cosmeticOwnership').get(itemId)))) throw new NotOwnedError();
+    }
+    const cur = await wrap(tx.objectStore('equippedCosmetics').get(slot));
+    if ((cur ? cur.itemId : null) === (itemId || null)) return cur || null;     // already so: nothing to change
+    const next = { slot, itemId: itemId || null, revision: cur ? cur.revision : 0, updatedAt: new Date().toISOString() };
+    tx.objectStore('equippedCosmetics').put(next);
+    enqueueOp(tx, 'cosmetic.equip', { slot, item_id: next.itemId, base_revision: next.revision });
+    return next;
+  });
+}
+
 export async function setDifficultyMode(db, mode) {
   if (!MODES.includes(mode)) throw new Error('Unknown mode.');
   const tx = db.transaction(['profile', 'syncQueue'], 'readwrite');
@@ -386,7 +437,8 @@ export async function exportData(db) {
   return {
     app: 'life-rpg', schemaVersion: BACKUP_SCHEMA_VERSION, exportFormatVersion: EXPORT_FORMAT_VERSION, exportedAt: new Date().toISOString(),
     data: { profile: [s.profile], attributes: s.attributes, quests: s.quests, completions: s.completions,
-      currencyLedger: s.currencyLedger, rewards: s.rewards, redemptions: s.redemptions },
+      currencyLedger: s.currencyLedger, rewards: s.rewards, redemptions: s.redemptions,
+      cosmeticOwnership: s.cosmeticOwnership, equippedCosmetics: s.equippedCosmetics },
   };
 }
 
@@ -401,6 +453,7 @@ export function upgradeBackup(b) {
     quests: fill(d.quests, (q) => ({ isGoldEligible: true, updatedAt: q.createdAt, revision: 0 })),
     completions: d.completions,
     currencyLedger: d.currencyLedger ?? [], rewards: fill(d.rewards ?? [], () => ({ revision: 0 })), redemptions: d.redemptions ?? [],
+    cosmeticOwnership: d.cosmeticOwnership ?? [], equippedCosmetics: d.equippedCosmetics ?? [],
   };
 }
 
@@ -412,10 +465,10 @@ export function validateBackup(b) {
   const int = (v) => Number.isInteger(v);
   const date = (v) => typeof v === 'string' && !Number.isNaN(Date.parse(v));
   if (!isObj(b) || b.app !== 'life-rpg') bad('This file is not a Life RPG backup.');
-  if (![1, 2, 3].includes(b.schemaVersion)) bad(`Unsupported schemaVersion: ${b.schemaVersion}.`);
+  if (![1, 2, 3, 4].includes(b.schemaVersion)) bad(`Unsupported schemaVersion: ${b.schemaVersion}.`);
   if (b.exportFormatVersion !== EXPORT_FORMAT_VERSION) bad(`Unsupported exportFormatVersion: ${b.exportFormatVersion}.`);
   if (!isObj(b.data)) bad('Backup has no data section.');
-  const required = b.schemaVersion >= 3 ? STORES : STORES.slice(0, 4);
+  const required = b.schemaVersion >= 4 ? STORES : b.schemaVersion === 3 ? STORES.slice(0, 7) : STORES.slice(0, 4);
   for (const s of required) if (!Array.isArray(b.data[s])) bad(`Backup is missing the "${s}" list.`);
   for (const s of STORES) if (b.data[s] !== undefined && !Array.isArray(b.data[s])) bad(`"${s}" must be a list.`);
   const d = upgradeBackup(b);
@@ -483,6 +536,21 @@ export function validateBackup(b) {
   for (const c of d.completions) { // no completion may claim Gold that the ledger does not hold
     if (c.goldAwarded > 0 && !d.currencyLedger.some((l) => l.relatedCompletionId === c.id && l.amount === c.goldAwarded)) bad('A completion is missing its Gold credit.');
   }
+  const ownIds = new Set();
+  for (const o of d.cosmeticOwnership) {
+    if (!isObj(o) || !str(o.itemId) || ownIds.has(o.itemId) || !['gold', 'achievement'].includes(o.source) || !int(o.pricePaid) || o.pricePaid < 0 || !date(o.acquiredAt)) bad('Cosmetic ownership data is invalid.');
+    ownIds.add(o.itemId);
+  }
+  const slotsSeen = new Set();
+  for (const e of d.equippedCosmetics) {
+    if (!isObj(e) || !str(e.slot) || slotsSeen.has(e.slot) || (e.itemId !== null && !str(e.itemId)) || !int(e.revision) || e.revision < 0) bad('Equipped item data is invalid.');
+    if (e.itemId !== null && !ownIds.has(e.itemId)) bad('An equipped item is not owned.');
+    slotsSeen.add(e.slot);
+  }
+  for (const o of d.cosmeticOwnership) {   // a purchased item needs its Gold debit; a Gold debit for an item needs the item
+    if (o.source === 'gold' && o.pricePaid > 0 && !d.currencyLedger.some((l) => l.relatedCosmeticId === o.itemId && l.amount === -o.pricePaid)) bad('A purchased item has no matching Gold debit.');
+  }
+  for (const l of d.currencyLedger) if (l.relatedCosmeticId != null && (!str(l.relatedCosmeticId) || (l.amount < 0 && !ownIds.has(l.relatedCosmeticId)))) bad('A Gold debit points to an item that is not owned.');
   for (const r of d.redemptions) {
     const rows = d.currencyLedger.filter((l) => l.relatedRedemptionId === r.id);
     if (!rows.some((l) => l.amount === -r.goldSpent)) bad(`Redemption "${r.rewardTitleSnapshot}" has no matching Gold debit.`);
