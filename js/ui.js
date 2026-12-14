@@ -1,4 +1,5 @@
 // DOM rendering only. Text is always inserted as text nodes (no innerHTML).
+import { CATEGORIES, SLOTS, itemsIn } from './cosmetics.js';
 import { EFFORT_TIERS, QUEST_TYPES, RECURRING, MODES, levelProgress, periodKeyFor, formatLocal, prepareBoard, weeklyConsistency, goldBalance, buildHistory } from './gameLogic.js';
 
 const $ = (s) => document.querySelector(s);
@@ -17,7 +18,7 @@ export function el(tag, props = {}, ...kids) {
 const bar = (pct, mini) => el('div', { class: 'bar' + (mini ? ' mini' : '') }, el('div', { class: 'fill', style: `width:${pct}%` }));
 
 export function showScreen(name) {
-  for (const s of ['home', 'rewards', 'profile']) $(`#screen-${s}`).hidden = s !== name;
+  for (const s of ['home', 'rewards', 'style', 'profile']) $(`#screen-${s}`).hidden = s !== name;
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.screen === name));
 }
 
@@ -103,6 +104,7 @@ export function renderHome(s, h) {
   // Optional sections are null when empty; filter them out (replaceChildren would print "null").
   root.replaceChildren(...[
     el('div', { class: 'hero' },
+      identityNode(s.profile, s.look),
       el('p', { class: 'lvl' }, `Level ${lp.level}`),
       el('p', { class: 'sub' }, `${lp.into} of ${lp.span} XP to level ${lp.level + 1}. Total ${s.profile.totalXp} XP.`),
       bar(lp.pct),
@@ -282,7 +284,7 @@ function syncNodes(sync, h) {
   if (a && a.failed.length) acts.push(act('Retry failed changes', h.onRetryFailed));
   out.push(el('div', { class: 'actions' }, ...acts));
   if (a) {
-    const label = (o) => (o.type.startsWith('settings') ? 'Your settings' : `"${(o.payload && o.payload.title) || 'An item'}"`);
+    const label = (o) => (o.type.startsWith('settings') ? 'Your settings' : o.type.startsWith('cosmetic') ? `Your ${SLOTS[o.payload.slot] || 'look'} choice` : `"${(o.payload && o.payload.title) || 'An item'}"`);
     for (const c of a.conflicts) {
       out.push(el('div', { class: 'attn' }, el('p', {}, `${label(c)} was changed on two devices.`),
         el('div', { class: 'actions' }, act('Keep this device\'s version', () => h.onResolve(c.seq, 'mine')), act('Use the cloud version', () => h.onResolve(c.seq, 'theirs')))));
@@ -340,3 +342,86 @@ export function configureResetDialog({ signedIn }) {
 export function showResetStep2() { $('#reset-step1').hidden = true; $('#reset-step2').hidden = false; $('#reset-form').elements.confirm.focus(); }
 export function setResetMessage(text, isError = false) { const p = $('#reset-msg'); p.textContent = text; p.className = isError ? 'err' : ''; }
 export function setResetBackupNote(text) { $('#reset-backup-note').textContent = text; }
+
+// ---- Style (cosmetics): purely visual, never affects XP, Gold or progress ------------------------------------------
+const CONFETTI = ['#f2b84b', '#58b8a6', '#e57a6e', '#8ab4ff', '#c792ea'];
+const FX_ICON = { sparkle: '\u2728', confetti: '\uD83C\uDF89', chime: '\uD83D\uDD14' };
+
+function previewNode(item) {
+  if (item.vars) return el('div', { class: 'swatches' }, ['--bg', '--panel', '--xp', '--ok'].map((k) => el('span', { class: 'swatch', style: `background:${item.vars[k]}` })));
+  if (item.css) return el('div', { class: 'wallprev', style: `background:${item.css};background-size:${item.size}` });
+  if (item.className && item.slot === 'frame') return el('div', { class: 'avatar ' + item.className }, 'A');
+  if (item.className) return el('span', { class: item.className }, 'Your Name');
+  if (item.text) return el('span', {}, item.text);
+  if (item.kind) return el('span', {}, FX_ICON[item.kind] || '');
+  return el('span', {}, item.emoji || '');
+}
+
+function identityNode(profile, look) {
+  if (!look || !look.hasIdentity) return null;
+  return el('div', { class: 'idrow' },
+    el('div', { class: 'avatar ' + (look.frame || '') }, (profile.displayName || 'P').slice(0, 1).toUpperCase()),
+    el('div', { class: 'idtext' }, el('span', { class: look.plate || '' }, `${profile.displayName || 'Player'}${look.title ? ' ' + look.title : ''}`), look.badge ? ` ${look.badge}` : ''),
+    el('div', { class: 'idright' }, `${look.companion || ''}${look.trophy || ''}`));
+}
+
+export function renderStyle(s, h) {
+  const root = $('#screen-style');
+  const balance = goldBalance(s.currencyLedger);
+  const owned = new Map(s.cosmeticOwnership.map((o) => [o.itemId, o]));
+  const equippedBy = new Map(s.equippedCosmetics.filter((e) => e.itemId).map((e) => [e.slot, e.itemId]));
+  const card = (item) => {
+    const isOwned = owned.has(item.id), isOn = equippedBy.get(item.slot) === item.id, short = item.price - balance;
+    return el('article', { class: 'quest' },
+      el('div', { class: 'preview' }, previewNode(item)),
+      el('h3', {}, item.name), el('p', {}, item.description),
+      el('div', { class: 'badges' }, el('span', { class: 'badge' }, SLOTS[item.slot]),
+        el('span', { class: 'badge xp' }, isOwned ? (isOn ? 'Equipped' : 'Owned') : `${item.price} Gold`)),
+      isOwned
+        ? el('button', { class: isOn ? '' : 'primary', onclick: () => (isOn ? h.onUnequip(item) : h.onEquip(item)) }, isOn ? 'Unequip' : 'Equip')
+        : [el('button', { class: 'primary', disabled: short > 0, onclick: () => h.onBuy(item, balance) }, 'Buy'),
+          short > 0 ? el('p', { class: 'sub' }, `You need ${short} more Gold.`) : null]);
+  };
+  root.replaceChildren(
+    el('div', { class: 'goldhero' }, el('p', { class: 'amt' }, `${balance} Gold`),
+      el('p', { class: 'sub' }, 'Cosmetics are purely visual. They never change your XP, Gold or progress, and what you buy is yours to keep.')),
+    el('div', { class: 'chips' }, CATEGORIES.map((c) => el('button', { 'aria-pressed': String(h.category === c.id), onclick: () => h.onCategory(c.id) }, c.label))),
+    ...itemsIn(h.category).map(card));
+}
+
+let appliedVars = [];
+export function applyAppearance(look) {
+  const root = document.documentElement, body = document.body;
+  for (const k of appliedVars) root.style.removeProperty(k);
+  appliedVars = [];
+  if (look.themeVars) for (const [k, v] of Object.entries(look.themeVars)) { root.style.setProperty(k, v); appliedVars.push(k); }
+  body.style.backgroundImage = look.wallpaper ? look.wallpaper.css : '';
+  body.style.backgroundSize = look.wallpaper ? look.wallpaper.size : '';
+  body.style.backgroundAttachment = look.wallpaper ? 'fixed' : '';
+}
+
+function chime() {
+  const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+  if (!Ctx) return;
+  const ctx = new Ctx(), o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime;
+  o.type = 'sine'; o.frequency.value = 880;
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.15, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+  o.connect(g); g.connect(ctx.destination); o.start(); o.stop(t + 0.55);
+  setTimeout(() => ctx.close(), 800);
+}
+// Decoration only: any failure is swallowed so an effect can never break the app. Respects "reduce motion".
+export function playEffect(kind) {
+  try {
+    if (kind === 'chime') return chime();
+    if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const layer = el('div', { class: 'fx-layer', 'aria-hidden': 'true' }), n = kind === 'sparkle' ? 18 : 30;
+    for (let i = 0; i < n; i++) {
+      const bit = el('span', { class: kind === 'sparkle' ? 'fx-spark' : 'fx-bit' }, kind === 'sparkle' ? '\u2728' : '');
+      if (kind === 'sparkle') { const a = (i / n) * Math.PI * 2; bit.style.setProperty('--dx', `${Math.cos(a) * 140}px`); bit.style.setProperty('--dy', `${Math.sin(a) * 140}px`); }
+      else { bit.style.left = `${Math.random() * 100}%`; bit.style.background = CONFETTI[i % CONFETTI.length]; bit.style.animationDelay = `${Math.random() * 0.3}s`; }
+      layer.append(bit);
+    }
+    document.body.append(layer);
+    setTimeout(() => layer.remove(), 1800);
+  } catch { /* decoration only */ }
+}
