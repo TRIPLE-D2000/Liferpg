@@ -2,11 +2,12 @@
 // (db.js) and pushed here. The server (supabase/migrations) is the referee: it deduplicates by operation id,
 // enforces one-completion-per-period and the never-negative Gold balance, and rejects stale devices after a reset.
 import { wrap, txDone, newId, getState, exportData } from './db.js';
-import { questFromRow, rewardFromRow, completionFromRow, ledgerFromRow, redemptionFromRow, settingsFromRow,
+import { questFromRow, rewardFromRow, completionFromRow, ledgerFromRow, redemptionFromRow, settingsFromRow, ownershipFromRow, equippedFromRow, cosmeticPurchasePayload,
   questToPayload, rewardToPayload, completionToPayload, ledgerToPayload, redemptionToPayload } from './syncOps.js';
 import { goldBalance, DEFAULT_ATTRIBUTES } from './gameLogic.js';
+import { itemById, SLOTS } from './cosmetics.js';
 
-const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions'];
+const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'cosmeticOwnership', 'equippedCosmetics'];
 const BLOCKING = ['pending', 'inflight', 'conflict'];
 const OFFLINE_RE = /failed to fetch|networkerror|network request failed|load failed|fetch failed/i;
 const isOffline = (e) => !!e && (e.code === 'offline' || OFFLINE_RE.test(e.message || ''));
@@ -47,7 +48,10 @@ export function snapshotOps(state, { includeSettings = true } = {}) {
   for (const r of state.rewards) op('snap:reward:' + r.id, 'reward.upsert', rewardToPayload(r, r.revision || 0));
   for (const q of state.quests) op('snap:quest:' + q.id, 'quest.upsert', questToPayload(q, q.revision || 0));
   const ledger = [...state.currencyLedger].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || b.amount - a.amount);
+  const ownBy = new Map((state.cosmeticOwnership || []).map((o) => [o.itemId, o]));
   for (const l of ledger) {   // chronological, so every redemption and debit finds the Gold it needs
+    const bought = l.relatedCosmeticId && l.amount < 0 && ownBy.get(l.relatedCosmeticId);
+    if (bought && bought.source === 'gold') { op('snap:cosmetic:' + bought.itemId, 'cosmetic.purchase', cosmeticPurchasePayload(bought, l, null)); continue; }
     const c = l.relatedCompletionId && comp.get(l.relatedCompletionId);
     if (c) op('snap:completion:' + c.id, 'completion.add', completionToPayload(c));
     const r = l.relatedRedemptionId && red.get(l.relatedRedemptionId);
@@ -62,6 +66,8 @@ export function snapshotOps(state, { includeSettings = true } = {}) {
     op('snap:redemption:' + r.id, 'redemption.add', redemptionToPayload(r));
     if (r.status === 'refunded') op('snap:refund:' + r.id, 'redemption.refund', { id: r.id, refunded_at: r.refundedAt || r.redeemedAt });
   }
+  for (const o of state.cosmeticOwnership || []) if (o.source !== 'gold') op('snap:own:' + o.itemId, 'cosmetic.own', { item_id: o.itemId, source: o.source, price_paid: o.pricePaid, acquired_at: o.acquiredAt });
+  for (const e of state.equippedCosmetics || []) op('snap:equip:' + e.slot, 'cosmetic.equip', { slot: e.slot, item_id: e.itemId, base_revision: e.revision || 0 });
   return ops;
 }
 
@@ -134,6 +140,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     if (st === 'conflict') { await setOp(op.seq, { status: 'conflict', server: r.server, message: 'Changed on another device' }); return false; }
     if (st === 'rejected_duplicate_period') { await quarantineCompletion(op); return true; }
     if (st === 'rejected_insufficient' && op.type === 'redemption.add') { await quarantineRedemption(op); return true; }
+    if (op.type === 'cosmetic.purchase' && ['rejected_already_owned', 'rejected_insufficient', 'rejected_price_mismatch', 'rejected_duplicate_key'].includes(st)) { await quarantinePurchase(op, st); return true; }
     if (st === 'rejected_deleted') {
       const tx = db.transaction(['syncQueue', 'syncMeta', 'quests'], 'readwrite');
       tx.objectStore('syncQueue').put({ ...cur, status: 'rejected', message: 'Deleted on another device' });
@@ -174,6 +181,26 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     await txDone(tx);
   }
 
+  // A purchase the server refused (already owned elsewhere, Gold spent elsewhere, outdated price): undo it locally. Nothing was charged on the server.
+  async function quarantinePurchase(op, why) {
+    const itemId = op.payload.item_id, name = (itemById(itemId) || { name: 'an item' }).name;
+    const tx = db.transaction(['cosmeticOwnership', 'currencyLedger', 'equippedCosmetics', 'syncQueue', 'syncMeta'], 'readwrite');
+    tx.objectStore('cosmeticOwnership').delete(itemId);                   // (an item owned elsewhere is re-added by the next pull)
+    tx.objectStore('currencyLedger').delete(op.payload.ledger_id);
+    if (why !== 'rejected_already_owned') {
+      const slot = (itemById(itemId) || {}).slot;
+      const eq = slot ? await wrap(tx.objectStore('equippedCosmetics').get(slot)) : null;
+      if (eq && eq.itemId === itemId) tx.objectStore('equippedCosmetics').delete(eq.slot);
+      await markRelated(tx, (r) => r.type === 'cosmetic.equip' && r.payload.item_id === itemId, 'The item was not purchased');
+    }
+    const cur = await wrap(tx.objectStore('syncQueue').get(op.seq));
+    if (cur) tx.objectStore('syncQueue').put({ ...cur, status: 'rejected', message: why });
+    await addNotice(tx, why === 'rejected_already_owned' ? `You already own "${name}" (bought on another device), so you were not charged again.`
+      : why === 'rejected_price_mismatch' ? `"${name}" changed price, so the purchase was cancelled. Nothing was charged. You can try again from the Style tab.`
+      : `Could not buy "${name}": the Gold was already spent on another device. Nothing was charged.`);
+    await txDone(tx);
+  }
+
   async function applyChanges(changes) {
     const tx = db.transaction(DATA.concat('syncQueue'), 'readwrite');
     const blocked = new Set((await wrap(tx.objectStore('syncQueue').getAll())).filter((r) => BLOCKING.includes(r.status) && r.recordKey).map((r) => r.recordKey));
@@ -205,7 +232,13 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
         const local = await wrap(S('redemptions').get(row.id)), server = redemptionFromRow(row);
         if (!local) { S('redemptions').add(server); changed = true; }
         else if (local.status !== 'refunded' && server.status === 'refunded') { S('redemptions').put({ ...local, status: 'refunded', refundedAt: server.refundedAt }); changed = true; }
-      }   // other tables (cosmetics, discipline) are handled by later versions of the app
+      } else if (table === 'ownership') {
+        if (!(await wrap(S('cosmeticOwnership').get(row.item_id)))) { S('cosmeticOwnership').add(ownershipFromRow(row)); changed = true; }
+      } else if (table === 'equipped') {
+        if (blocked.has('equip:' + row.slot)) continue;
+        const local = await wrap(S('equippedCosmetics').get(row.slot)), server = equippedFromRow(row);
+        if (!local || server.revision >= (local.revision || 0)) { S('equippedCosmetics').put(server); changed = true; }
+      }   // other tables (discipline) are handled by later versions of the app
     }
     if (touched) await recomputeDerived(tx);
     await txDone(tx);
@@ -298,7 +331,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     const user = await auth.requireUser();
     const m = await getMeta(db);
     const probe = await cloud.pull(null, 0, 1);
-    const gen = probe.generation, cloudCounts = { quests: 0, completions: 0, ledger: 0, rewards: 0 };
+    const gen = probe.generation, cloudCounts = { quests: 0, completions: 0, ledger: 0, rewards: 0, ownership: 0 };
     let cursor = 0;
     for (let page = 0; page < 200; page++) {
       const r = await cloud.pull(gen, cursor, 1000);
@@ -307,7 +340,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
       if (!r.has_more) break;
     }
     const s = await getState(db);
-    const local = { quests: s.quests.length, completions: s.completions.length, ledger: s.currencyLedger.length, rewards: s.rewards.length };
+    const local = { quests: s.quests.length, completions: s.completions.length, ledger: s.currencyLedger.length, rewards: s.rewards.length, ownership: s.cosmeticOwnership.length };
     return { user, generation: gen, foreign: !!m.linkedUserId && m.linkedUserId !== user.id,
       cloud: { ...cloudCounts, hasData: Object.values(cloudCounts).some((n) => n > 0) }, local: { ...local, hasData: Object.values(local).some((n) => n > 0) } };
   }
@@ -327,7 +360,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     if (choice === 'cloud') {
       const backupJson = JSON.stringify(await exportData(db), null, 2);
       const tx = db.transaction([...DATA, 'syncQueue', 'syncMeta'], 'readwrite');
-      for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue']) tx.objectStore(n).clear();
+      for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'cosmeticOwnership', 'equippedCosmetics']) tx.objectStore(n).clear();
       for (const a of await wrap(tx.objectStore('attributes').getAll())) tx.objectStore('attributes').put({ ...a, totalXp: 0 });
       const p = await wrap(tx.objectStore('profile').get('player_1'));
       tx.objectStore('profile').put({ ...p, totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, updatedAt: new Date().toISOString() });
@@ -351,7 +384,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     return run();
   }
   async function resolveConflict(seq, choice) {
-    const tx = db.transaction(['syncQueue', 'quests', 'rewards', 'profile'], 'readwrite');
+    const tx = db.transaction(['syncQueue', 'quests', 'rewards', 'profile', 'equippedCosmetics'], 'readwrite');
     const op = await wrap(tx.objectStore('syncQueue').get(seq));
     if (!op || op.status !== 'conflict') { await txDone(tx); return; }
     if (choice === 'theirs') {
@@ -359,6 +392,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
       if (op.type === 'quest.upsert') { if (s.deleted_at) tx.objectStore('quests').delete(s.id); else tx.objectStore('quests').put(questFromRow(s)); }
       else if (op.type === 'reward.upsert') tx.objectStore('rewards').put(rewardFromRow(s));
       else if (op.type === 'settings.update') { const p = await wrap(tx.objectStore('profile').get('player_1')); tx.objectStore('profile').put({ ...p, ...settingsFromRow(s) }); }
+      else if (op.type === 'cosmetic.equip') tx.objectStore('equippedCosmetics').put(equippedFromRow(s));
       tx.objectStore('syncQueue').delete(seq);
     } else {
       tx.objectStore('syncQueue').put({ ...op, opId: newId(), status: 'pending', server: undefined, message: undefined, payload: { ...op.payload, base_revision: op.server.revision } });
@@ -372,7 +406,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   // Replaces every local gameplay record with a fresh default save. One transaction: it either completes or changes nothing.
   async function wipeLocal(generation, { linkedUserId = null, staleBackup = null } = {}) {
     const tx = db.transaction([...DATA, 'syncQueue', 'syncMeta'], 'readwrite');
-    for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'attributes', 'profile']) tx.objectStore(n).clear();
+    for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'attributes', 'profile', 'cosmeticOwnership', 'equippedCosmetics']) tx.objectStore(n).clear();
     const now = new Date().toISOString();
     tx.objectStore('profile').add({ id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now });
     DEFAULT_ATTRIBUTES.forEach((a) => tx.objectStore('attributes').add({ ...a, totalXp: 0 }));
@@ -389,7 +423,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   async function adoptReset(generation) {
     const m = await getMeta(db);
     const s = await getState(db);
-    const hadData = s.quests.length + s.completions.length + s.rewards.length + s.currencyLedger.length > 0;
+    const hadData = s.quests.length + s.completions.length + s.rewards.length + s.currencyLedger.length + s.cosmeticOwnership.length > 0;
     await wipeLocal(generation, { linkedUserId: m.linkedUserId, staleBackup: hadData ? { at: new Date().toISOString(), json: JSON.stringify(await exportData(db)) } : null });
     const tx = db.transaction('syncMeta', 'readwrite');
     await addNotice(tx, hadData
