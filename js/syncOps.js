@@ -57,11 +57,19 @@ export const redemptionFromRow = (r) => {
 export const settingsToPayload = (fields, base) => ({ ...fields, base_revision: base });
 export const settingsFromRow = (r) => ({ displayName: r.display_name, difficultyMode: r.difficulty_mode, weeklyTargetDays: r.weekly_target_days, revision: r.revision });
 
+export const cosmeticPurchasePayload = (own, debit, item) => ({
+  item_id: own.itemId, price_paid: own.pricePaid, ledger_id: debit.id, transaction_key: debit.transactionKey,
+  reason: debit.reason, acquired_at: own.acquiredAt,
+});
+export const ownershipFromRow = (r) => ({ itemId: r.item_id, source: r.source, pricePaid: r.price_paid, acquiredAt: iso(r.acquired_at) });
+export const equippedFromRow = (r) => ({ slot: r.slot, itemId: r.item_id || null, revision: r.revision, updatedAt: iso(r.updated_at) });
+
 // Which local record an op edits (ops on the same record are coalesced while still unsent). null = append-only.
 export const recordKeyOf = (type, p) => {
   if (type.startsWith('quest.')) return `quest:${p.id}`;
   if (type.startsWith('reward.')) return `reward:${p.id}`;
   if (type === 'settings.update') return 'settings';
+  if (type === 'cosmetic.equip') return `equip:${p.slot}`;
   return null;
 };
-export const isEditOp = (type) => ['quest.upsert', 'quest.delete', 'reward.upsert', 'settings.update'].includes(type);
+export const isEditOp = (type) => ['quest.upsert', 'quest.delete', 'reward.upsert', 'settings.update', 'cosmetic.equip'].includes(type);
