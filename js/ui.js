@@ -1,5 +1,7 @@
 // DOM rendering only. Text is always inserted as text nodes (no innerHTML).
 import { CATEGORIES, SLOTS, itemsIn } from './cosmetics.js';
+import { settingsOf, INTENSITIES, allocateRecovery, clearCost, forgivenessAvailable, restrictionsAt, deadlineInfo, pointsNeeded } from './discipline.js';
+import { describeReminder } from './reminders.js';
 import { EFFORT_TIERS, QUEST_TYPES, RECURRING, MODES, levelProgress, periodKeyFor, formatLocal, prepareBoard, weeklyConsistency, goldBalance, buildHistory } from './gameLogic.js';
 
 const $ = (s) => document.querySelector(s);
@@ -57,7 +59,16 @@ const MODE_LABEL = (m) => m[0].toUpperCase() + m.slice(1);
 
 export function renderHome(s, h) {
   const root = $('#screen-home');
-  const mode = s.profile.difficultyMode;
+  const mode = s.profile.difficultyMode, st = settingsOf(s.profile);
+  const fmtWhen = (iso) => new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const extraBadges = (q) => {   // deadline and reminder badges; no urgency styling and no reminder badges while resting
+    const out = [], info = deadlineInfo(q, s.completions.find((c) => c.questId === q.id), s.now.getTime(), mode);
+    if (info) out.push(el('span', { class: 'badge' + (info.soon ? ' warn' : '') }, info.state === 'upcoming' ? `Due ${fmtWhen(info.due)}` : info.state === 'missed' ? 'Deadline passed' : info.state === 'excused' ? 'Deadline excused' : info.state === 'met' ? 'Done in time' : 'Finished late'));
+    if (q.reminder && mode !== 'rest') out.push(el('span', { class: 'badge' }, 'Reminder: ' + describeReminder(q.reminder)));
+    return out;
+  };
+  const pendingCount = (s.penalties || []).filter((p) => p.status === 'pending').length;
+  const noticeBar = pendingCount && mode !== 'rest' ? el('div', { class: 'notice-bar' }, el('span', {}, `You have ${pendingCount} discipline notice${pendingCount === 1 ? '' : 's'} to review. Nothing happens until you do.`), act('Review', h.onReviewPenalty)) : null;
   const lp = levelProgress(s.profile.totalXp);
   const attrName = Object.fromEntries(s.attributes.map((a) => [a.id, a.name]));
   const board = prepareBoard(s.quests, mode, { filter: h.filter, showAnyway: h.showAnyway, expanded: h.expanded });
@@ -65,7 +76,7 @@ export function renderHome(s, h) {
   const badges = (q) => el('div', { class: 'badges' },
     el('span', { class: 'badge' }, QUEST_TYPES[q.type]),
     el('span', { class: 'badge' }, attrName[q.attributeId] || q.attributeId),
-    el('span', { class: 'badge xp' }, `+${q.xpReward} XP`));
+    el('span', { class: 'badge xp' }, `+${q.xpReward} XP`), ...extraBadges(q));
 
   const card = ({ quest: q, collapsed }) => {
     if (collapsed) {
@@ -81,7 +92,9 @@ export function renderHome(s, h) {
       el('button', { class: 'primary', disabled: done, onclick: () => h.onComplete(q) }, done ? (q.type === 'daily' ? 'Done today' : 'Done this week') : 'Complete'),
       el('div', { class: 'actions' },
         act('Edit', () => h.onEdit(q)), act('Pause', () => h.onStatus(q, 'pause')),
-        act('Archive', () => h.onStatus(q, 'archive')), act('Delete quest', () => h.onDelete(q), 'danger')));
+        act('Archive', () => h.onStatus(q, 'archive')), st.enabled ? act('Abandon', () => h.onAbandon(q)) : null,
+        act('Delete quest', () => h.onDelete(q), 'danger')),
+      q.reminder && mode !== 'rest' ? el('div', { class: 'actions' }, act('Add to calendar', () => h.onCalendar(q)), h.isAndroid ? act('Set phone alarm', () => h.onAlarm(q)) : null) : null);
   };
 
   const list = (title, quests, buttons) => (quests.length
@@ -103,6 +116,7 @@ export function renderHome(s, h) {
 
   // Optional sections are null when empty; filter them out (replaceChildren would print "null").
   root.replaceChildren(...[
+    noticeBar,
     el('div', { class: 'hero' },
       identityNode(s.profile, s.look),
       el('p', { class: 'lvl' }, `Level ${lp.level}`),
@@ -127,6 +141,7 @@ export function renderHome(s, h) {
     list('Paused quests', withStatus('paused'), (q) => [act('Resume', () => h.onStatus(q, 'resume')), act('Archive', () => h.onStatus(q, 'archive')), del(q)]),
     list('Completed quests', withStatus('completed'), (q) => [act('Archive', () => h.onStatus(q, 'archive')), del(q)]),
     list('Archived quests', withStatus('archived'), (q) => [act('Restore', () => h.onStatus(q, 'restore')), del(q)]),
+    list('Abandoned quests', withStatus('abandoned'), (q) => [act('Restore', () => h.onStatus(q, 'restore')), del(q)]),
   ].filter(Boolean));
 }
 
@@ -143,6 +158,8 @@ export function renderProfile(s, h) {
     el('h2', {}, 'Weekly target'),
     el('select', { class: 'inline', 'aria-label': 'Active days per week', onchange: (e) => h.onTarget(Number(e.target.value)) },
       [1, 2, 3, 4, 5, 6, 7].map((n) => el('option', { value: String(n), selected: n === s.profile.weeklyTargetDays }, `${n} active ${n === 1 ? 'day' : 'days'} per week`))),
+    ...disciplineNodes(s, h),
+    ...reminderNodes(s, h),
     el('h2', {}, 'Data backup'),
     el('div', { class: 'data-actions' },
       el('button', { onclick: h.onExport }, 'Export JSON'),
@@ -424,4 +441,65 @@ export function playEffect(kind) {
     document.body.append(layer);
     setTimeout(() => layer.remove(), 1800);
   } catch { /* decoration only */ }
+}
+
+// ---- Discipline and reminders (Profile) ------------------------------------------------------------------------
+function disciplineNodes(s, h) {
+  const st = settingsOf(s.profile), nowMs = s.now.getTime(), mode = s.profile.difficultyMode;
+  const events = new Map((s.disciplineEvents || []).map((e) => [e.id, e]));
+  const pens = s.penalties || [], active = pens.filter((p) => p.status === 'active'), pending = pens.filter((p) => p.status === 'pending');
+  const alloc = allocateRecovery(pens, s.completions), balance = goldBalance(s.currencyLedger), fg = forgivenessAvailable(pens, st.intensity, nowMs), res = restrictionsAt(pens, nowMs);
+  const when = (iso) => new Date(iso).toLocaleDateString([], { day: 'numeric', month: 'short' });
+  const out = [el('h2', {}, 'Discipline'),
+    el('div', { class: 'acct' },
+      el('p', { class: 'sub' }, 'Optional. Discipline adds consequences for commitments you choose, like a deadline you set or abandoning a quest, always with a way to recover. It never reduces your XP or level, never creates Gold debt, and does nothing in Rest mode.'),
+      el('p', {}, el('b', {}, st.enabled ? `Discipline is on (${INTENSITIES[st.intensity].label})` : 'Discipline is off'), st.enabled ? '' : '. Nothing here can affect you.'),
+      el('div', { class: 'modes' }, Object.entries(INTENSITIES).map(([k, v]) => el('button', { 'aria-pressed': String(st.intensity === k), onclick: () => h.onIntensity(k) }, v.label))),
+      ...Object.entries(INTENSITIES).map(([k, v]) => el('p', { class: 'sub' }, el('b', {}, `${v.label}${st.intensity === k ? ' (selected)' : ''}: `), v.blurb)),   // every level is explained before any is chosen
+      el('p', { class: 'sub' }, 'In Gentle mode every consequence becomes recovery only. Switching modes never punishes or forgives anything that already happened.'),
+      el('p', { class: 'sub' }, 'What can trigger it:'),
+      el('div', { class: 'actions' },
+        el('button', { class: 'sm', 'aria-pressed': String(st.triggers.deadlines), onclick: () => h.onTrigger('deadlines') }, `Deadlines I set: ${st.triggers.deadlines ? 'on' : 'off'}`),
+        el('button', { class: 'sm', 'aria-pressed': String(st.triggers.abandon), onclick: () => h.onTrigger('abandon') }, `Abandoning a quest: ${st.triggers.abandon ? 'on' : 'off'}`)),
+      el('div', { class: 'actions sep' }, act(st.enabled ? 'Turn Discipline off' : 'Turn Discipline on', h.onDisciplineToggle, st.enabled ? '' : 'primary')))];
+  if (mode === 'rest') out.push(el('p', { class: 'sub' }, 'You are resting. Penalties are paused: nothing new is judged and nothing is applied. You can still look at everything here.'));
+  if (res.challengeCooldownUntil) out.push(el('p', { class: 'sub' }, `Cooldown: you cannot start new challenges until ${new Date(res.challengeCooldownUntil).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}. Quests and recovery are never blocked.`));
+  if (res.cosmeticOffUntil) out.push(el('p', { class: 'sub' }, `Cosmetic effects are paused until ${new Date(res.cosmeticOffUntil).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}. You keep everything you own.`));
+  for (const p of pending) {
+    const ev = events.get(p.eventId);
+    out.push(el('div', { class: 'pen' }, el('h3', {}, ev ? `Notice: ${ev.questTitleSnapshot}` : 'Notice'), el('p', { class: 'sub' }, 'Waiting for you to read it. Nothing has been applied.'), act('Review', h.onReviewPenalty, 'primary')));
+  }
+  for (const p of active) {
+    const ev = events.get(p.eventId), earned = alloc.get(p.id) ? alloc.get(p.id).earned : 0, need = pointsNeeded(p), cost = clearCost(p, earned);
+    out.push(el('div', { class: 'pen' },
+      el('h3', {}, ev ? ev.questTitleSnapshot : 'Penalty'),
+      el('p', { class: 'sub' }, `${ev && ev.kind === 'abandoned' ? 'Abandoned' : 'Missed deadline'}. ${p.components.gold.applied ? `${p.components.gold.applied} Gold was deducted once. ` : ''}Clears by itself on ${when(p.expiresAt)}.`),
+      el('p', {}, `Recovery: ${Math.min(earned, need)} of ${need} points`), bar(Math.round((100 * Math.min(earned, need)) / need), true),
+      el('p', { class: 'sub' }, 'Any quests you finish count. A small quest is 1 point, standard 2, meaningful 3, major 4.'),
+      el('div', { class: 'actions' },
+        act(cost.cost ? `Clear with ${cost.cost} Gold` : 'Recovery complete', () => h.onClearGold(p, cost.cost), ''),
+        act('Use forgiveness', () => h.onForgive(p), '')),
+      cost.cost && balance < cost.cost ? el('p', { class: 'sub' }, `You need ${cost.cost - balance} more Gold to clear it this way.`) : null,
+      !fg.available ? el('p', { class: 'sub' }, `Forgiveness was used recently. It is available again on ${when(fg.nextAt)}.`) : null));
+  }
+  if (active.length || pending.length) out.push(el('div', { class: 'actions' }, act('Add a recovery quest', h.onAddRecovery)));
+  const old = pens.filter((p) => p.status === 'cleared' || p.status === 'expired');
+  const excused = (s.disciplineEvents || []).filter((e) => e.outcome === 'excused_rest');
+  if (old.length || excused.length) {
+    out.push(el('details', { class: 'manage' }, el('summary', {}, `Earlier penalties and events (${old.length + excused.length})`),
+      ...old.map((p) => { const ev = events.get(p.eventId); return el('p', { class: 'hist-line' }, `${ev ? ev.questTitleSnapshot : 'Penalty'}: ${p.status === 'expired' ? 'ended on its own' : { recovery: 'cleared by recovery', gold: 'cleared with Gold', forgiveness: 'forgiven', completed_late: 'cleared by finishing the quest' }[p.clearedBy] || 'cleared'} (${when(p.clearedAt)})`); }),
+      ...excused.map((e) => el('p', { class: 'hist-line' }, `${e.questTitleSnapshot}: excused because you were resting (${when(e.occurredAt)})`))));
+  }
+  return out;
+}
+
+function reminderNodes(s, h) {
+  const n = s.notifications || { supported: false, permission: 'default' };
+  const status = !n.supported ? 'Notifications are not available in this browser, so reminders appear inside the app and in the calendar or alarm options.'
+    : n.permission === 'granted' ? 'Notifications are on.' : n.permission === 'denied' ? 'Notifications are blocked. You can allow them in your browser settings for this site.' : 'Notifications are not enabled yet.';
+  return [el('h2', {}, 'Reminders'),
+    el('div', { class: 'acct' },
+      el('p', {}, status),
+      n.supported && n.permission === 'default' ? el('div', { class: 'actions' }, act('Allow notifications', h.onEnableNotifications, 'primary')) : null,
+      el('p', { class: 'sub' }, 'Pick a reminder time when you create or edit a quest. Reminders appear while Life RPG is open or running in the background. For one that rings when the app is closed, use "Set phone alarm" (Android) or "Add to calendar" on the quest. Reminders stay quiet in Rest mode.'))];
 }
