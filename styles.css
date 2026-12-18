@@ -116,3 +116,11 @@ ul.plain li{margin:2px 0}
 .fx-spark{position:absolute;left:50%;top:38%;font-size:22px;animation:fxburst 1.1s ease-out forwards}
 @keyframes fxburst{to{transform:translate(var(--dx),var(--dy)) scale(1.5);opacity:0}}
 @media (prefers-reduced-motion:reduce){.fx-layer{display:none}}
+
+.notice-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--panel);border:1px solid var(--xp);border-radius:12px;padding:10px 12px;margin-bottom:10px}
+.notice-bar span{flex:1}
+.badge.warn{color:var(--xp);border-color:var(--xp)}
+#choice-body{white-space:pre-line}
+.pen{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px;background:var(--panel)}
+.pen h3{margin:0 0 4px;font-size:1rem}.pen p{margin:0 0 8px}
+.hist-line{color:var(--muted);font-size:.9rem;margin:6px 0}
