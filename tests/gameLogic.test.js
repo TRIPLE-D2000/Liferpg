@@ -110,7 +110,7 @@ test('export then import restores progress', () => withDb(async (db) => {
   await completeQuest(db, q.id);
   const backup = JSON.stringify(await exportData(db));
   const b = JSON.parse(backup);
-  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 4, 1]); // backup format 4 adds cosmetics (older formats still import)
+  eq([b.app, b.schemaVersion, b.exportFormatVersion], ['life-rpg', 5, 1]); // backup format 5 adds Discipline data (older formats still import)
   const q2 = await quest(db, { type: 'main', effortTier: 'major' });
   await completeQuest(db, q2.id);
   eq((await getState(db)).profile.totalXp, 60);
@@ -180,10 +180,10 @@ async function withLegacy(version, profileExtra, questExtra, fn) {
   try { await fn(db); } finally { db.close(); indexedDB.deleteDatabase(name); }
 }
 const storeNames = (db) => [...db.objectStoreNames].sort();
-const V5_STORES = ['attributes', 'completions', 'cosmeticOwnership', 'currencyLedger', 'equippedCosmetics', 'profile', 'quests', 'redemptions', 'rewards', 'syncMeta', 'syncQueue'];
+const V6_STORES = ['attributes', 'completions', 'cosmeticOwnership', 'currencyLedger', 'disciplineEvents', 'equippedCosmetics', 'modeEvents', 'penalties', 'profile', 'quests', 'redemptions', 'rewards', 'syncMeta', 'syncQueue'];
 
-test('fresh database is v5 with the Gold, sync and cosmetics stores and indexes', () => withDb(async (db) => {
-  eq(db.version, 5); eq(storeNames(db), V5_STORES);
+test('fresh database is v6 with the Gold, sync, cosmetics and Discipline stores and indexes', () => withDb(async (db) => {
+  eq(db.version, 6); eq(storeNames(db), V6_STORES);
   const tx = db.transaction(['currencyLedger', 'rewards', 'redemptions'], 'readonly');
   eq([...tx.objectStore('currencyLedger').indexNames].sort(), ['byCompletion', 'byCreatedAt', 'byRedemption', 'byTransactionKey']);
   eq([...tx.objectStore('rewards').indexNames], ['byCreatedAt']);
@@ -201,8 +201,9 @@ test('ledger transactionKey is unique at the database layer', () => withDb(async
   });
   eq(err, 'ConstraintError');
 }));
-test('v1 -> v5 migration preserves data and adds safe defaults', () => withLegacy(1, {}, {}, async (db) => {
-  eq(db.version, 5); eq(storeNames(db), V5_STORES);
+test('v1 -> v6 migration preserves data, adds safe defaults, and keeps Discipline OFF', () => withLegacy(1, {}, {}, async (db) => {
+  eq(db.version, 6);
+  { const s0 = await getState(db); eq([s0.profile.disciplineEnabled, s0.profile.disciplineIntensity, s0.profile.disciplineEnabledAt, s0.modeEvents.map((m) => m.mode), s0.disciplineEvents.length, s0.penalties.length], [false, 'standard', null, ['gentle'], 0, 0]); } eq(storeNames(db), V6_STORES);
   const s = await getState(db);
   eq([s.profile.totalXp, s.profile.difficultyMode, s.profile.displayName], [35, 'gentle', 'Daniel']);
   eq(s.profile.weeklyTargetDays, 4);
@@ -212,9 +213,9 @@ test('v1 -> v5 migration preserves data and adds safe defaults', () => withLegac
   ok(!('goldAwarded' in s.completions[0]), 'old completions must not gain Gold');
   eq(s.currencyLedger.length, 0); eq(s.rewards.length, 0); eq(s.redemptions.length, 0);
 }));
-test('v2 -> v5 migration keeps Phase 2 values and adds Gold, sync and cosmetics fields', () =>
+test('v2 -> v6 migration keeps Phase 2 values and adds Gold, sync, cosmetics and Discipline fields', () =>
   withLegacy(2, { weeklyTargetDays: 6 }, { updatedAt: '2026-11-22T00:00:00.000Z', status: 'paused' }, async (db) => {
-    eq(db.version, 5);
+    eq(db.version, 6);
     const s = await getState(db);
     eq(s.profile.weeklyTargetDays, 6);
     eq([s.quests[0].updatedAt, s.quests[0].status, s.quests[0].isGoldEligible], ['2026-11-22T00:00:00.000Z', 'paused', true]);
@@ -265,7 +266,7 @@ test('v3 backup restores ledger, rewards, redemptions and the derived balance', 
   eq([s.rewards.length, s.redemptions.length, s.currencyLedger.length], [1, 1, 2]);
   eq(sumLedger(s), 20);
   const again = JSON.parse(JSON.stringify(await exportData(db)));
-  eq([again.schemaVersion, again.data.currencyLedger.length], [4, 2]);
+  eq([again.schemaVersion, again.data.currencyLedger.length], [5, 2]);
 }));
 test('completions whose quest was deleted are valid history', () => withDb(async (db) => {
   const d = baseData(); d.quests = [];
