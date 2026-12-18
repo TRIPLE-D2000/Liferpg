@@ -4,7 +4,7 @@ const iso = (v) => (v == null ? v : new Date(v).toISOString());
 
 export const questToPayload = (q, base = 0) => ({
   id: q.id, title: q.title, finish_condition: q.finishCondition || '', type: q.type, effort_tier: q.effortTier,
-  attribute_id: q.attributeId, xp_reward: q.xpReward, status: q.status, is_gold_eligible: q.isGoldEligible !== false,
+  attribute_id: q.attributeId, xp_reward: q.xpReward, status: q.status === 'abandoned' ? 'archived' : q.status, is_gold_eligible: q.isGoldEligible !== false,
   created_at: q.createdAt, updated_at: q.updatedAt || q.createdAt, base_revision: base,
 });
 export const questFromRow = (r) => ({
