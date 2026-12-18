@@ -40,6 +40,11 @@
     <label>Quest type <select name="type"></select></label>
     <label>Linked attribute <select name="attributeId"></select></label>
     <label>Effort tier <select name="effortTier"></select></label>
+    <label id="deadline-row" hidden>Deadline (optional): a commitment you choose <input name="deadlineAt" type="datetime-local"></label>
+    <p id="deadline-note" class="sub" hidden></p>
+    <label id="rem-once-row" hidden>Reminder (optional) <input name="reminderOnce" type="datetime-local"></label>
+    <label id="rem-day-row" hidden>Reminder day <select name="reminderDay"><option value="">No reminder</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
+    <label id="rem-time-row" hidden>Reminder time (optional) <input name="reminderTime" type="time"></label>
     <label class="check"><input type="checkbox" name="isGoldEligible" checked> Earns Gold when completed</label>
     <div class="row">
       <button value="cancel" formnovalidate>Cancel</button>
