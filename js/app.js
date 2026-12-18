@@ -1,6 +1,8 @@
 // State coordination and event wiring.
-import { openDatabase, getState, purchaseCosmetic, equipCosmetic, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
-import { levelFromXp, localDayKey, goldAwardFor } from './gameLogic.js';
+import { openDatabase, getState, setDiscipline, abandonQuest, evaluateDiscipline, acknowledgePenalty, clearPenaltyWithGold, forgivePenalty, markReminder, purchaseCosmetic, equipCosmetic, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
+import { levelFromXp, localDayKey, goldAwardFor, goldBalance } from './gameLogic.js';
+import { settingsOf, INTENSITIES, DEADLINE_TYPES, planFor, countRepeats, describePenalty, restrictionsAt } from './discipline.js';
+import { dueReminders, nextOccurrenceMs, alarmIntentUrl, icsFor, SNOOZE_MS } from './reminders.js';
 import { createAuth } from './auth.js';
 import { createSync, describeLink, ResetError } from './sync.js';
 import { createCloud } from './cloudDb.js';
@@ -22,20 +24,23 @@ async function reload() {   // re-read local data and redraw (used after sync br
   ui.setAttributeOptions(state.data.attributes);
   render();
 }
-async function refresh() {  // after a local change: redraw, then let the sync engine pick it up
+async function refresh() {  // after a local change: redraw, then let the sync engine and the Discipline/reminder check pick it up
   await reload();
   if (sync) sync.onLocalChange();
+  tick();
 }
 function render() {
-  const look = appearanceFor(state.data.equippedCosmetics, state.data.cosmeticOwnership.map((o) => o.itemId));
+  const restr = restrictionsAt(state.data.penalties, Date.now());   // a temporary Discipline restriction can pause cosmetic effects (nothing is lost)
+  const look = appearanceFor(state.data.equippedCosmetics, state.data.cosmeticOwnership.map((o) => o.itemId), { effectsOff: !!restr.cosmeticOffUntil });
   state.look = look; ui.applyAppearance(look);
-  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi, look };
+  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi, look, notifications: notifState() };
   ui.renderSyncPill(syncUi.status, auth.getState().status);
   ui.renderHome(s, { filter: state.filter, showAnyway: state.showAnyway, expanded: state.expanded,
-    onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest });
+    onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest, onAbandon, onCalendar, onAlarm, onReviewPenalty, isAndroid });
   ui.renderStyle(s, { category: state.styleCategory, onCategory, onBuy, onEquip, onUnequip });
   ui.renderRewards(s, { onNewReward, onEditReward, onArchiveReward, onRestoreReward, onRedeem, onRefund });
-  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup });
+  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup,
+    onIntensity, onTrigger, onDisciplineToggle, onReviewPenalty, onClearGold, onForgive, onAddRecovery, onEnableNotifications });
   ui.showScreen(state.screen);
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { ui.toast(e.message || 'Something went wrong.', true); } };
@@ -67,19 +72,48 @@ function openQuestDialog(q) {
   state.editId = q ? q.id : null;
   f.reset();
   if (q) {
+    f.elements.deadlineAt.value = toLocalInput(q.deadlineAt);
+    const r = q.reminder;
+    f.elements.reminderOnce.value = r && r.kind === 'once' ? toLocalInput(r.at) : ''; f.elements.reminderTime.value = r && r.time ? r.time : ''; f.elements.reminderDay.value = r && r.kind === 'weekly' ? String(r.day) : '';
     f.elements.title.value = q.title; f.elements.finishCondition.value = q.finishCondition || ''; f.elements.type.value = q.type;
     f.elements.attributeId.value = q.attributeId; f.elements.effortTier.value = q.effortTier; f.elements.isGoldEligible.checked = q.isGoldEligible !== false;
   }
+  syncQuestFields();
   $('quest-dialog-title').textContent = q ? 'Edit quest' : 'New quest';
   $('quest-submit').textContent = q ? 'Save changes' : 'Create quest';
   d.returnValue = '';
   d.showModal();
 }
+// Shows the deadline and reminder inputs that fit the chosen quest type (and only deadlines while Discipline is on).
+function syncQuestFields() {
+  const f = $('quest-form').elements, type = f.type.value, editing = state.editId ? state.data.quests.find((x) => x.id === state.editId) : null;
+  const canDeadline = settingsOf(state.data.profile).enabled && DEADLINE_TYPES.includes(type);
+  const passed = !!(editing && editing.deadlineAt && Date.parse(editing.deadlineAt) <= Date.now());
+  $('deadline-row').hidden = !canDeadline; f.deadlineAt.disabled = passed;
+  $('deadline-note').hidden = !canDeadline;
+  $('deadline-note').textContent = passed ? 'This deadline has already passed, so it cannot be changed.' : 'A deadline is a commitment you choose. If it passes unfinished, Discipline applies your chosen consequence, after you have read a notice. A reminder has no consequence.';
+  $('rem-once-row').hidden = !DEADLINE_TYPES.includes(type);   // one-off reminders for Main, Milestone and Side quests
+  $('rem-time-row').hidden = type !== 'daily' && type !== 'weekly';
+  $('rem-day-row').hidden = type !== 'weekly';
+}
+const pad2 = (n) => String(n).padStart(2, '0');
+const toLocalInput = (iso) => { if (!iso) return ''; const d = new Date(iso); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+function readReminder(el, type) {
+  if (DEADLINE_TYPES.includes(type)) return el.reminderOnce.value ? { kind: 'once', at: new Date(el.reminderOnce.value).toISOString() } : null;
+  if (type === 'daily') return el.reminderTime.value ? { kind: 'daily', time: el.reminderTime.value } : null;
+  const day = el.reminderDay.value, time = el.reminderTime.value;
+  if (!day && !time) return null;
+  if (day === '' || !time) throw new Error('Pick both a day and a time for the weekly reminder, or clear both.');
+  return { kind: 'weekly', day: Number(day), time };
+}
+const sameReminder = (a, b) => (!a && !b) || (!!a && !!b && a.kind === b.kind && (a.kind === 'once' ? toLocalInput(a.at) === toLocalInput(b.at) : a.time === b.time && a.day === b.day));
+const isAndroid = /Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
 const onNew = () => openQuestDialog(null);
 const onEdit = (q) => openQuestDialog(q);
 
 const STATUS_TOAST = { pause: 'Quest paused.', resume: 'Quest resumed.', archive: 'Quest archived.', restore: 'Quest restored.' };
 const onStatus = guard(async (q, action) => {
+  if (action === 'pause' || action === 'archive') await evaluateDiscipline(db);   // a deadline that already passed is recorded first, so setting a quest aside is never a way around it
   await changeQuestStatus(db, q.id, action);
   await refresh();
   ui.toast(STATUS_TOAST[action]);
@@ -94,6 +128,125 @@ const onDelete = guard(async (q) => {
   await refresh();
   ui.toast('Quest deleted. Your history is kept.');
 });
+
+// ---- Discipline (optional, always explained first) ---------------------------------------------------------------
+const settingsNow = () => settingsOf(state.data.profile);
+const onIntensity = guard(async (k) => { await setDiscipline(db, { intensity: k }); await refresh(); });
+const onTrigger = guard(async (key) => { await setDiscipline(db, { triggers: { [key]: !settingsNow().triggers[key] } }); await refresh(); });
+const onDisciplineToggle = guard(async () => {
+  const st = settingsNow();
+  if (!st.enabled) {
+    if (!(await ui.confirmDialog('Turn on Discipline?', `${INTENSITIES[st.intensity].label}: ${INTENSITIES[st.intensity].blurb}\n\nIt only applies to deadlines you set from now on, and every consequence is shown to you before it happens. Nothing from the past is judged. You can turn it off any time.`, 'Turn on'))) return;
+    await setDiscipline(db, { enabled: true }); ui.toast('Discipline is on.');
+  } else {
+    if (!(await ui.confirmDialog('Turn off Discipline?', 'No new penalties will be created. Penalties you already have stay until you recover, and your history is kept.', 'Turn off'))) return;
+    await setDiscipline(db, { enabled: false }); ui.toast('Discipline is off.');
+  }
+  await refresh();
+});
+const onReviewPenalty = guard(async () => {
+  await evaluateDiscipline(db); await reload();
+  const pen = state.data.penalties.filter((p) => p.status === 'pending').sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+  if (!pen) { ui.toast('Nothing to review.'); return; }
+  const ev = state.data.disciplineEvents.find((e) => e.id === pen.eventId);
+  const plan = planFor({ intensity: ev.intensity, mode: ev.mode, effortTier: ev.effortTier, repeats: countRepeats(state.data.disciplineEvents, ev.occurredAt) });
+  const d = describePenalty({ ...pen, plan }, ev, goldBalance(state.data.currencyLedger));
+  const resting = state.data.profile.difficultyMode === 'rest';
+  const body = [d.trigger, d.why, 'What will happen:\n- ' + d.will.join('\n- '), 'How to recover: ' + d.recover,
+    resting ? 'You are resting, so nothing can be applied right now. Come back to this when you are ready.' : 'Nothing happens until you choose to continue.'].join('\n\n');
+  const choice = await ui.choiceDialog(d.title, body, resting ? [{ id: 'close', label: 'Close' }] : [{ id: 'ack', label: 'I understand, continue', primary: true }, { id: 'later', label: 'Review later' }]);
+  if (choice !== 'ack') return;
+  await acknowledgePenalty(db, pen.id);
+  await refresh();
+  ui.toast('Applied. You can recover from Profile, Discipline.');
+});
+const onClearGold = guard(async (p, cost) => {
+  if (!cost) { await evaluateDiscipline(db); await refresh(); return; }
+  const bal = goldBalance(state.data.currencyLedger);
+  if (!(await ui.confirmDialog('Clear this penalty with Gold?', `It costs ${cost} Gold. You have ${bal} Gold, leaving ${bal - cost}. Your recovery progress is replaced by this payment.`, 'Pay and clear'))) return;
+  await clearPenaltyWithGold(db, p.id); await refresh(); ui.toast('Penalty cleared.');
+});
+const onForgive = guard(async (p) => {
+  if (!(await ui.confirmDialog('Use forgiveness?', 'The penalty is dismissed. Your history stays exactly as it is, and Gold already deducted is not refunded. Forgiveness can only be used now and then.', 'Forgive'))) return;
+  try { await forgivePenalty(db, p.id); }
+  catch (e) { if (e.name === 'ForgivenessUnavailableError') { ui.toast(`Forgiveness is available again on ${new Date(e.nextAt).toLocaleDateString()}.`, true); return; } throw e; }
+  await refresh(); ui.toast('Penalty forgiven.');
+});
+const onAddRecovery = guard(async () => {
+  await createQuest(db, { title: 'Recovery: one small step', type: 'side', effortTier: 'small', attributeId: 'order', isRecovery: true });
+  await refresh(); ui.toast('Added a small recovery quest. Any quest you finish counts too.');
+});
+const onAbandon = guard(async (q) => {
+  await evaluateDiscipline(db);
+  const st = settingsNow(), mode = state.data.profile.difficultyMode;
+  const live = st.enabled && st.triggers.abandon && q.deadlineAt && q.deadlineConsent && !q.deadlineExcused && Date.parse(q.deadlineAt) > Date.now();
+  let msg;
+  if (!live) msg = `"${q.title}" will be abandoned. No penalty applies because it has no live deadline that you set.`;
+  else if (mode === 'rest') msg = `"${q.title}" will be abandoned. You are resting, so no penalty applies.`;
+  else {
+    const plan = planFor({ intensity: st.intensity, mode, effortTier: q.effortTier, repeats: countRepeats(state.data.disciplineEvents, new Date().toISOString()) });
+    msg = `"${q.title}" has a deadline you set, so abandoning it breaks that commitment. You will read a notice first. Then: ${plan.gold ? `${plan.gold} Gold is deducted once (never below zero), and ` : ''}you earn ${plan.points} recovery points.`;
+  }
+  if (!(await ui.confirmDialog('Abandon this quest?', msg, 'Abandon'))) return;
+  const r = await abandonQuest(db, q.id);
+  await refresh();
+  ui.toast(r.penalty ? 'Quest abandoned. A notice is waiting for you to review.' : 'Quest abandoned.');
+});
+
+// ---- Reminders: notification while the app is open or in the background; alarm and calendar for when it is closed ----
+let swReg = null, ticking = false, reminderDialogOpen = false;
+const notifState = () => ({ supported: typeof Notification !== 'undefined', permission: typeof Notification !== 'undefined' ? Notification.permission : 'denied' });
+const onEnableNotifications = guard(async () => { if (typeof Notification === 'undefined') return; await Notification.requestPermission(); render(); });
+async function systemNotify(title, body, tag) {
+  try {
+    if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    const reg = swReg || (navigator.serviceWorker && await navigator.serviceWorker.getRegistration());
+    if (reg && reg.showNotification) await reg.showNotification(title, { body, tag, data: { url: location.href } });   // Android requires the service worker route
+    else new Notification(title, { body, tag });
+  } catch { /* a notification is a courtesy: never let it break the app */ }
+}
+const onCalendar = guard(async (q) => {
+  const ics = icsFor(q, Date.now());
+  if (!ics) { ui.toast('That reminder time has already passed.', true); return; }
+  downloadText(ics, `${q.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 40) || 'reminder'}.ics`, 'text/calendar');
+  ui.toast('Open the file to add it to your calendar with an alert.');
+});
+const onAlarm = guard(async (q) => {
+  const next = nextOccurrenceMs(q.reminder, Date.now());
+  if (next === null) { ui.toast('That reminder time has already passed.', true); return; }
+  const d = new Date(next);
+  ui.toast('Opening your Clock app. If nothing opens, use Add to calendar instead.');
+  location.href = alarmIntentUrl({ hour: d.getHours(), minute: d.getMinutes(), label: q.title });
+});
+async function promptReminder(rem) {
+  if (reminderDialogOpen || (typeof document !== 'undefined' && document.hidden) || document.querySelector('dialog[open]')) return;
+  reminderDialogOpen = true;
+  try {
+    const choice = await ui.choiceDialog('Reminder', `Time for: ${rem.title}`, [{ id: 'open', label: 'Open my quests', primary: true }, { id: 'snooze', label: 'Snooze 10 minutes' }, { id: 'dismiss', label: 'Dismiss' }]);
+    if (choice === 'snooze') await markReminder(db, rem.questId, { snoozedUntil: new Date(Date.now() + SNOOZE_MS).toISOString() });
+    if (choice === 'open') { state.screen = 'home'; render(); }
+  } finally { reminderDialogOpen = false; }
+}
+async function checkReminders() {
+  const s = await getState(db);
+  const due = dueReminders({ quests: s.quests, completions: s.completions, nowMs: Date.now(), mode: s.profile.difficultyMode });
+  for (const d of due) {
+    await markReminder(db, d.questId, { lastFiredAt: new Date(d.occurrenceMs).toISOString(), snoozedUntil: null });
+    if (d.action === 'fire') { ui.toast(`Reminder: ${d.title}`); systemNotify('Life RPG reminder', d.title, 'rem-' + d.questId); promptReminder(d); }
+  }
+  return due.length;
+}
+// Runs every 30 seconds, when the app regains focus, and after changes: missed deadlines, recovery, expiry, reminders.
+function tick() {
+  if (!db || ticking) return;
+  ticking = true;
+  (async () => {
+    const r = await evaluateDiscipline(db);
+    const reminded = await checkReminders();
+    if (r.created.length || r.excused.length || r.settled.length || reminded) await reload();
+    if (r.created.length && state.data.profile.difficultyMode !== 'rest') ui.toast('You have a discipline notice to review. Nothing happens until you read it.');
+  })().catch(() => { /* the app keeps working; the next tick tries again */ }).finally(() => { ticking = false; });
+}
 
 // ---- Style (cosmetics)
 function onCategory(c) { state.styleCategory = c; render(); }
@@ -118,8 +271,8 @@ const onResolve = guard(async (seq, choice) => { await sync.resolveConflict(seq,
 const onDismissNotice = guard(async (id) => { await sync.dismissNotice(id); syncUi.attention = await sync.attention(); render(); });
 const onSetupSync = () => { setupDeclined = false; startSetup(); };
 
-function downloadText(text, filename) {
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: filename });
+function downloadText(text, filename, mime = 'application/json') {
+  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob([text], { type: mime })), download: filename });
   a.click();
   URL.revokeObjectURL(a.href);
 }
@@ -282,6 +435,12 @@ async function init() {
     const f = $('quest-form');
     const fields = { title: f.elements.title.value, finishCondition: f.elements.finishCondition.value, type: f.elements.type.value, attributeId: f.elements.attributeId.value,
       effortTier: f.elements.effortTier.value, isGoldEligible: f.elements.isGoldEligible.checked };
+    const existing = state.editId ? state.data.quests.find((x) => x.id === state.editId) : null;
+    if (!$('deadline-row').hidden && !f.elements.deadlineAt.disabled && (!existing || toLocalInput(existing.deadlineAt) !== f.elements.deadlineAt.value)) {
+      fields.deadlineAt = f.elements.deadlineAt.value ? new Date(f.elements.deadlineAt.value).toISOString() : null;      // only sent when the player changed it
+    }
+    const rem = readReminder(f.elements, fields.type);
+    if (!existing ? rem : !sameReminder(existing.reminder, rem)) fields.reminder = rem;
     if (state.editId) { await updateQuest(db, state.editId, fields); await refresh(); ui.toast('Quest updated. Past completions are unchanged.'); }
     else { await createQuest(db, fields); await refresh(); ui.toast('Quest created.'); }
   }));
@@ -301,7 +460,10 @@ async function init() {
     lastStatus = a.status;
   });
   window.addEventListener('online', () => { auth.refreshState(); if (sync) sync.run(); });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { auth.refreshState(); if (sync) sync.run(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { auth.refreshState(); if (sync) sync.run(); tick(); } });
+  setInterval(tick, 30000);
+  $('quest-form').elements.type.addEventListener('change', syncQuestFields);
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').then((r) => { swReg = r; }).catch(() => { /* reminders still appear inside the app */ });
   setInterval(() => { if (!document.hidden && sync) sync.run(); }, 60000);
 
   $('reward-dialog').addEventListener('close', guard(async (e) => {
