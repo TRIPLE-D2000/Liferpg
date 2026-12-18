@@ -1,13 +1,13 @@
 // Sync engine: local-first. IndexedDB stays the source of truth for the UI; every change is queued in an outbox
 // (db.js) and pushed here. The server (supabase/migrations) is the referee: it deduplicates by operation id,
 // enforces one-completion-per-period and the never-negative Gold balance, and rejects stale devices after a reset.
-import { wrap, txDone, newId, getState, exportData } from './db.js';
+import { wrap, txDone, newId, getState, exportData, newProfile } from './db.js';
 import { questFromRow, rewardFromRow, completionFromRow, ledgerFromRow, redemptionFromRow, settingsFromRow, ownershipFromRow, equippedFromRow, cosmeticPurchasePayload,
   questToPayload, rewardToPayload, completionToPayload, ledgerToPayload, redemptionToPayload } from './syncOps.js';
 import { goldBalance, DEFAULT_ATTRIBUTES } from './gameLogic.js';
 import { itemById, SLOTS } from './cosmetics.js';
 
-const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'cosmeticOwnership', 'equippedCosmetics'];
+const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'cosmeticOwnership', 'equippedCosmetics', 'modeEvents', 'disciplineEvents', 'penalties'];
 const BLOCKING = ['pending', 'inflight', 'conflict'];
 const OFFLINE_RE = /failed to fetch|networkerror|network request failed|load failed|fetch failed/i;
 const isOffline = (e) => !!e && (e.code === 'offline' || OFFLINE_RE.test(e.message || ''));
@@ -215,7 +215,11 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
         const local = await wrap(S('quests').get(row.id));
         if (row.deleted_at) { if (local) { S('quests').delete(row.id); changed = true; } continue; }
         const server = questFromRow(row);
-        if (!local || server.revision >= (local.revision || 0)) { S('quests').put(server); changed = true; }
+        if (!local || server.revision >= (local.revision || 0)) {
+          const merged = { ...(local || {}), ...server };                 // keep this device's own fields (deadlines, reminders)
+          if (local && local.status === 'abandoned' && server.status === 'archived') merged.status = 'abandoned';   // the server stores "abandoned" as archived for now
+          S('quests').put(merged); changed = true;
+        }
       } else if (table === 'completions') {
         if (await wrap(S('completions').get(row.id))) continue;
         if (await wrap(S('completions').index('byQuestPeriod').get([row.quest_id, row.period_key]))) continue;   // local duplicate: resolved on push
@@ -360,10 +364,12 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     if (choice === 'cloud') {
       const backupJson = JSON.stringify(await exportData(db), null, 2);
       const tx = db.transaction([...DATA, 'syncQueue', 'syncMeta'], 'readwrite');
-      for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'cosmeticOwnership', 'equippedCosmetics']) tx.objectStore(n).clear();
+      for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'cosmeticOwnership', 'equippedCosmetics', 'modeEvents', 'disciplineEvents', 'penalties']) tx.objectStore(n).clear();
       for (const a of await wrap(tx.objectStore('attributes').getAll())) tx.objectStore('attributes').put({ ...a, totalXp: 0 });
       const p = await wrap(tx.objectStore('profile').get('player_1'));
-      tx.objectStore('profile').put({ ...p, totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, updatedAt: new Date().toISOString() });
+      const fresh = new Date().toISOString();
+      tx.objectStore('profile').put({ ...newProfile(fresh), createdAt: p.createdAt, displayName: p.displayName });
+      tx.objectStore('modeEvents').add({ id: newId(), mode: 'normal', at: fresh });
       for (const [key, value] of Object.entries({ linkedUserId: info.user.id, generation: info.generation, cursor: 0, snapshotPending: false, lastLocalBackup: { at: new Date().toISOString(), json: backupJson } })) tx.objectStore('syncMeta').put({ key, value });
       await txDone(tx);
       return { backupJson };
@@ -406,9 +412,10 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   // Replaces every local gameplay record with a fresh default save. One transaction: it either completes or changes nothing.
   async function wipeLocal(generation, { linkedUserId = null, staleBackup = null } = {}) {
     const tx = db.transaction([...DATA, 'syncQueue', 'syncMeta'], 'readwrite');
-    for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'attributes', 'profile', 'cosmeticOwnership', 'equippedCosmetics']) tx.objectStore(n).clear();
+    for (const n of ['quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'syncQueue', 'attributes', 'profile', 'cosmeticOwnership', 'equippedCosmetics', 'modeEvents', 'disciplineEvents', 'penalties']) tx.objectStore(n).clear();
     const now = new Date().toISOString();
-    tx.objectStore('profile').add({ id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now });
+    tx.objectStore('profile').add(newProfile(now));
+    tx.objectStore('modeEvents').add({ id: newId(), mode: 'normal', at: now });
     DEFAULT_ATTRIBUTES.forEach((a) => tx.objectStore('attributes').add({ ...a, totalXp: 0 }));
     const meta = tx.objectStore('syncMeta');
     const next = { generation, cursor: 0, snapshotPending: false, notices: [] };
