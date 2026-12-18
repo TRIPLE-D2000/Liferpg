@@ -44,7 +44,7 @@ export const itemById = (id) => BY_ID.get(id) || null;
 export const itemsIn = (category) => CATALOG.filter((i) => i.category === category);
 
 // What the interface should look like, from the equipped slots. Items that are not owned are ignored (e.g. after a reset).
-export function appearanceFor(equipped, ownedIds) {
+export function appearanceFor(equipped, ownedIds, { effectsOff = false } = {}) {   // effectsOff: a temporary Discipline restriction (nothing is lost or un-owned)
   const owned = new Set(ownedIds);
   const pick = {};
   for (const e of equipped || []) {
@@ -60,7 +60,7 @@ export function appearanceFor(equipped, ownedIds) {
     title: pick.title ? pick.title.text : null,
     companion: pick.companion ? pick.companion.emoji : null,
     trophy: pick.trophy ? pick.trophy.emoji : null,
-    fx: { levelup: pick.fx_levelup ? pick.fx_levelup.kind : null, complete: pick.fx_complete ? pick.fx_complete.kind : null, sound: pick.fx_sound ? pick.fx_sound.kind : null },
+    fx: effectsOff ? { levelup: null, complete: null, sound: null } : { levelup: pick.fx_levelup ? pick.fx_levelup.kind : null, complete: pick.fx_complete ? pick.fx_complete.kind : null, sound: pick.fx_sound ? pick.fx_sound.kind : null },
     hasIdentity: !!(pick.frame || pick.plate || pick.badge || pick.title || pick.companion || pick.trophy),
   };
 }
