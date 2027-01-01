@@ -55,7 +55,7 @@ export const redemptionFromRow = (r) => {
 };
 
 export const settingsToPayload = (fields, base) => ({ ...fields, base_revision: base });
-export const settingsFromRow = (r) => ({ displayName: r.display_name, difficultyMode: r.difficulty_mode, weeklyTargetDays: r.weekly_target_days, revision: r.revision });
+export const settingsFromRow = (r) => ({ displayName: r.display_name, avatar: r.avatar ?? null, difficultyMode: r.difficulty_mode, weeklyTargetDays: r.weekly_target_days, revision: r.revision });
 
 export const cosmeticPurchasePayload = (own, debit, item) => ({
   item_id: own.itemId, price_paid: own.pricePaid, ledger_id: debit.id, transaction_key: debit.transactionKey,
