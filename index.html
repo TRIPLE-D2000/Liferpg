@@ -3,10 +3,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<script>
+/* Startup safety net (runs before anything else). If the last start never finished, or the phone is low on memory, the app
+   starts in Lite mode (no blur, glow or animation). If something fails while starting, a help box appears instead of a blank page. */
+(function () {
+  var root = document.documentElement;
+  try {
+    var ls = window.localStorage, lite = ls.getItem('liferpg.lite'), crashed = ls.getItem('liferpg.booting') === '1';
+    if (crashed && lite === null) { ls.setItem('liferpg.lite', 'on'); lite = 'on'; root.setAttribute('data-auto-lite', '1'); }
+    if (lite === 'on' || (lite === null && navigator.deviceMemory && navigator.deviceMemory <= 2) || /[?&]lite=1/.test(location.search)) root.classList.add('lite');
+    ls.setItem('liferpg.booting', '1');
+  } catch (e) { /* storage unavailable: carry on */ }
+  window.__showBootHelp = function (msg) {
+    var b = document.getElementById('boot-help'); if (!b) return;
+    b.hidden = false; var m = document.getElementById('boot-msg'); if (m && msg) m.textContent = String(msg).slice(0, 200);
+  };
+  window.__bootTimer = setTimeout(function () { window.__showBootHelp(''); }, 9000);
+  window.addEventListener('error', function (e) { window.__showBootHelp(e && e.message ? e.message : 'Something went wrong while starting.'); });
+  window.addEventListener('unhandledrejection', function (e) { window.__showBootHelp(e && e.reason && e.reason.message ? e.reason.message : 'Something went wrong while starting.'); });
+})();
+</script>
 <title>Life RPG</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<div id="boot-help" class="boot-help" hidden><b>Life RPG is taking a while to start.</b> <span id="boot-msg"></span><div><button type="button" onclick="location.reload()">Reload</button> <a href="?lite=1">Open in Lite mode</a></div><small>Your progress is safe on this device.</small></div>
 <header class="top"><h1>Life RPG <span id="sync-pill" class="pill" hidden></span></h1></header>
 <main>
   <section id="screen-home" class="screen"></section>
@@ -124,6 +145,7 @@
   </form>
 </dialog>
 
+<input type="file" id="avatar-file" accept="image/*" hidden>
 <input type="file" id="import-file" accept="application/json,.json" hidden>
 <script type="module" src="js/app.js"></script>
 </body>
