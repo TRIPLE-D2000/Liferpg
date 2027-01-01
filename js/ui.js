@@ -2,6 +2,9 @@
 import { CATEGORIES, SLOTS, itemsIn } from './cosmetics.js';
 import { settingsOf, INTENSITIES, allocateRecovery, clearCost, forgivenessAvailable, restrictionsAt, deadlineInfo, pointsNeeded } from './discipline.js';
 import { describeReminder } from './reminders.js';
+import { initialOf } from './profile.js';
+import { resetStatus, niceDate } from './resetPolicy.js';
+import { levelTitle, RARITY, TYPE_STYLE, ATTR_STYLE, welcomeFor } from './flavor.js';
 import { EFFORT_TIERS, QUEST_TYPES, RECURRING, MODES, levelProgress, periodKeyFor, formatLocal, prepareBoard, weeklyConsistency, goldBalance, buildHistory } from './gameLogic.js';
 
 const $ = (s) => document.querySelector(s);
@@ -75,18 +78,19 @@ export function renderHome(s, h) {
   const wc = weeklyConsistency(s.completions, s.now, s.profile.weeklyTargetDays);
   const badges = (q) => el('div', { class: 'badges' },
     el('span', { class: 'badge' }, QUEST_TYPES[q.type]),
+    el('span', { class: 'badge rar' }, RARITY[q.effortTier].name),
     el('span', { class: 'badge' }, attrName[q.attributeId] || q.attributeId),
     el('span', { class: 'badge xp' }, `+${q.xpReward} XP`), ...extraBadges(q));
 
   const card = ({ quest: q, collapsed }) => {
     if (collapsed) {
-      return el('article', { class: 'quest soft' }, el('h3', {}, q.title),
+      return el('article', { class: `quest soft ${RARITY[q.effortTier].cls}` }, el('div', { class: 'qhead' }, el('span', { class: 'qicon' }, TYPE_STYLE[q.type].icon), el('h3', {}, q.title)),
         el('div', { class: 'badges' }, el('span', { class: 'badge' }, EFFORT_TIERS[q.effortTier].label)),
         act('Show quest', () => h.onExpand(q.id)));
     }
     const done = RECURRING.has(q.type) && s.completions.some((c) => c.questId === q.id && c.periodKey === periodKeyFor(q.type, s.now));
-    return el('article', { class: 'quest' },
-      el('h3', {}, q.title),
+    return el('article', { class: `quest ${RARITY[q.effortTier].cls} type-${q.type}` },
+      el('div', { class: 'qhead' }, el('span', { class: 'qicon', title: TYPE_STYLE[q.type].tag }, TYPE_STYLE[q.type].icon), el('h3', {}, q.title)),
       q.finishCondition ? el('p', {}, q.finishCondition) : null,
       badges(q),
       el('button', { class: 'primary', disabled: done, onclick: () => h.onComplete(q) }, done ? (q.type === 'daily' ? 'Done today' : 'Done this week') : 'Complete'),
@@ -114,15 +118,23 @@ export function renderHome(s, h) {
   else if (!board.resting) boardNodes.push(el('p', { class: 'empty' }, 'No quests here yet. Create one to start earning XP.'));
   else if (h.showAnyway) boardNodes.push(el('p', { class: 'empty' }, 'No active quests to show.'));
 
+  const w = welcomeFor({ name: s.profile.displayName, quests: s.quests, completions: s.completions, now: s.now, mode, weekCount: wc.count, weekTarget: wc.target, level: lp.level, xpToNext: lp.span - lp.into });
+  const welcomeNode = h.welcomeDay === w.dayKey ? null : el('div', { class: 'welcome' },
+    el('button', { class: 'wx', type: 'button', 'aria-label': 'Hide this message', onclick: h.onDismissWelcome }, '\u2715'),
+    el('p', { class: 'hello' }, w.hello), el('p', { class: 'wline' }, w.line),
+    w.next ? el('p', { class: 'wnext' }, `A gentle place to start: "${w.next.title}" (+${w.next.xpReward} XP)`) : null,
+    el('p', { class: 'wspark' }, w.spark));
+
   // Optional sections are null when empty; filter them out (replaceChildren would print "null").
   root.replaceChildren(...[
     noticeBar,
-    el('div', { class: 'hero' },
-      identityNode(s.profile, s.look),
-      el('p', { class: 'lvl' }, `Level ${lp.level}`),
+    welcomeNode,
+    el('div', { class: 'hero ' + ((s.look && s.look.xpbar) || '') },
+      identityNode(s.profile, s.look, lp, h),
+      el('div', { class: 'lvlrow' }, el('p', { class: 'lvl' }, `Level ${lp.level}`), el('span', { class: 'ltitle' }, levelTitle(lp.level))),
       el('p', { class: 'sub' }, `${lp.into} of ${lp.span} XP to level ${lp.level + 1}. Total ${s.profile.totalXp} XP.`),
-      bar(lp.pct),
-      el('p', { class: 'sub' }, `${goldBalance(s.currencyLedger)} Gold`)),
+      xpBar(lp),
+      el('p', { class: 'goldchip' }, `${goldBalance(s.currencyLedger)} Gold`)),
     el('div', { class: 'week' },
       el('b', {}, `${wc.count} / ${wc.target} active days this week`),
       el('div', { class: 'dots' }, wc.days.map((d, i) => el('span', { class: 'dot' + (d.active ? ' on' : '') + (d.today ? ' today' : ''), title: d.key }, 'MTWTFSS'[i]))),
@@ -131,7 +143,10 @@ export function renderHome(s, h) {
     el('h2', {}, 'Attributes'),
     el('div', { class: 'attrs' }, s.attributes.map((a) => {
       const ap = levelProgress(a.totalXp);
-      return el('div', { class: 'attr' }, el('b', {}, a.name), el('span', {}, `${a.totalXp} XP`), bar(ap.pct, true));
+      const style = ATTR_STYLE[a.id] || { icon: '\u2728', color: '#f0b84a' };
+      return el('div', { class: 'attr', style: `--attr:${style.color}` },
+        el('div', { class: 'attrhead' }, el('span', { class: 'aico' }, style.icon), el('b', {}, a.name), el('em', {}, `Lv ${ap.level}`)),
+        el('span', {}, `${a.totalXp} XP`), bar(ap.pct, true));
     })),
     el('h2', {}, `Quest board${mode === 'normal' ? '' : ' (' + MODE_LABEL(mode) + ' mode)'}`),
     el('div', { class: 'chips' }, [['all', 'All'], ...Object.entries(QUEST_TYPES)].map(([k, t]) =>
@@ -150,6 +165,7 @@ export function renderProfile(s, h) {
   const attrName = Object.fromEntries(s.attributes.map((a) => [a.id, a.name]));
   const history = [...s.completions].sort((a, b) => b.completedAt.localeCompare(a.completedAt));
   root.replaceChildren(
+    ...profileCardNodes(s, h),
     ...accountNodes(s.account, h, s.sync),
     el('h2', {}, 'Mode'),
     el('div', { class: 'modes' }, MODES.map((m) =>
@@ -165,7 +181,7 @@ export function renderProfile(s, h) {
       el('button', { onclick: h.onExport }, 'Export JSON'),
       el('button', { onclick: h.onImport }, 'Import JSON')),
     ...staleBackupNodes(s.sync, h),
-    ...resetNodes(h),
+    ...resetNodes(h, s),
     el('h2', {}, 'Completion history'),
     history.length
       ? el('ul', { class: 'log' }, history.map((c) => el('li', {},
@@ -333,13 +349,15 @@ function staleBackupNodes(sync, h) {
     el('div', { class: 'actions' }, act('Download it', h.onDownloadStaleBackup), act('Discard it', h.onDiscardStaleBackup)))];
 }
 
-function resetNodes(h) {
+function resetNodes(h, s) {
+  const st = resetStatus(s.sync && s.sync.attention ? s.sync.attention.lastResetAt : null, s.now.getTime());
   return [
     el('h2', {}, 'Account management'),
     el('div', { class: 'acct danger-zone' },
       el('p', {}, el('b', {}, 'Reset Account')),
-      el('p', { class: 'sub' }, 'Erases your Life RPG progress and starts fresh. Your login stays, so you will not need to register again. This is different from signing out, and it does not delete your account.'),
-      el('div', { class: 'actions' }, act('Reset Account...', h.onResetAccount, 'danger'))),
+      el('p', { class: 'sub' }, 'Erases your Life RPG progress and starts fresh. Your login stays, so you will not need to register again. This is different from signing out, and it does not delete your account. A reset can only be done once every 30 days.'),
+      st.allowed ? null : el('p', {}, `Your next reset is available on ${niceDate(st.availableAt)} (in ${st.daysLeft} day${st.daysLeft === 1 ? '' : 's'}).`),
+      el('div', { class: 'actions' }, st.allowed ? act('Reset Account...', h.onResetAccount, 'danger') : el('button', { class: 'sm danger', disabled: true }, 'Reset Account...'))),
   ];
 }
 
@@ -349,8 +367,8 @@ export function configureResetDialog({ signedIn }) {
   $('#reset-step1').hidden = false; $('#reset-step2').hidden = true;
   $('#reset-scope').textContent = signedIn ? 'on this device and in your cloud account' : 'on this device';
   $('#reset-login-note').textContent = signedIn
-    ? 'Your login stays. Your other devices are cleared too the next time they sync, and can never bring old progress back. This cannot be undone.'
-    : 'This cannot be undone.';
+    ? 'Your login stays. Your other devices are cleared too the next time they sync, and can never bring old progress back. This cannot be undone, and you can only reset once every 30 days.'
+    : 'This cannot be undone, and you can only reset once every 30 days.';
   $('#reset-backup-note').textContent = '';
   setResetMessage('');
   $('#reset-confirm').disabled = true;
@@ -374,12 +392,69 @@ function previewNode(item) {
   return el('span', {}, item.emoji || '');
 }
 
-function identityNode(profile, look) {
-  if (!look || !look.hasIdentity) return null;
-  return el('div', { class: 'idrow' },
-    el('div', { class: 'avatar ' + (look.frame || '') }, (profile.displayName || 'P').slice(0, 1).toUpperCase()),
-    el('div', { class: 'idtext' }, el('span', { class: look.plate || '' }, `${profile.displayName || 'Player'}${look.title ? ' ' + look.title : ''}`), look.badge ? ` ${look.badge}` : ''),
-    el('div', { class: 'idright' }, `${look.companion || ''}${look.trophy || ''}`));
+// ---- the "main character" card ------------------------------------------------------------------------------------
+const NS = 'http://www.w3.org/2000/svg';
+const svg = (tag, attrs = {}) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
+const raf = (fn) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(fn) : setTimeout(fn, 16));
+const memory = { level: null, pct: 0 };   // what was drawn last time, so the bar and ring can glide to the new value instead of jumping
+
+export function avatarNode(profile, look, size = 44) {
+  return el('div', { class: 'avatar' + (look && look.frame ? ' ' + look.frame : ''), style: `width:${size}px;height:${size}px` },
+    profile.avatar ? el('img', { src: profile.avatar, alt: '' }) : initialOf(profile.displayName));
+}
+
+function xpBar(lp) {
+  const from = memory.level === lp.level ? memory.pct : 0;
+  const fill = el('div', { class: 'fill', style: `width:${from}%` });
+  raf(() => { fill.style.width = lp.pct + '%'; });
+  return el('div', { class: 'bar xp' }, fill);
+}
+
+function ringNode(lp) {
+  const R = 30, C = 2 * Math.PI * R, from = memory.level === lp.level ? memory.pct : 0;
+  const fill = svg('circle', { class: 'ring-fill', cx: 34, cy: 34, r: R, 'stroke-dasharray': C.toFixed(2), 'stroke-dashoffset': (C * (1 - from / 100)).toFixed(2) });
+  raf(() => { fill.setAttribute('stroke-dashoffset', (C * (1 - lp.pct / 100)).toFixed(2)); });
+  const root = svg('svg', { class: 'ring', viewBox: '0 0 68 68', 'aria-hidden': 'true' });
+  root.append(svg('circle', { class: 'ring-track', cx: 34, cy: 34, r: R }), fill);
+  memory.level = lp.level; memory.pct = lp.pct;
+  return root;
+}
+
+function identityNode(profile, look, lp, h) {
+  const wrap = el('button', { class: 'avatarwrap', type: 'button', 'aria-label': 'Edit your profile', onclick: h.onEditProfile }, ringNode(lp), avatarNode(profile, look, 52), el('span', { class: 'lvlchip' }, String(lp.level)));
+  return el('div', { class: 'idrow' }, wrap,
+    el('div', { class: 'idtext' }, el('span', { class: (look && look.plate) || '' }, `${profile.displayName || 'Player'}${look && look.title ? ' ' + look.title : ''}`), look && look.badge ? ` ${look.badge}` : ''),
+    el('div', { class: 'idright' }, `${(look && look.companion) || ''}${(look && look.trophy) || ''}`));
+}
+
+// Small celebrations. Decoration only, skipped entirely when motion is set to Off.
+export function getMotion() {
+  try { const v = window.localStorage.getItem('liferpg.motion'); if (v) return v; } catch { /* storage may be unavailable */ }
+  return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches ? 'off' : 'full';
+}
+export function setMotion(mode) {
+  try { window.localStorage.setItem('liferpg.motion', mode); } catch { /* ignore */ }
+  document.documentElement.dataset.motion = mode;
+}
+// Lite mode: 'on', 'off', or 'auto' (follows the startup safety net and the phone's memory). It only removes visual effects.
+export function getLite() { try { return window.localStorage.getItem('liferpg.lite') || 'auto'; } catch { return 'auto'; } }
+export function setLite(v) {
+  try { if (v === 'auto') window.localStorage.removeItem('liferpg.lite'); else window.localStorage.setItem('liferpg.lite', v); } catch { /* ignore */ }
+  const low = typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 2;
+  document.documentElement.classList.toggle('lite', v === 'on' || (v === 'auto' && !!low));
+}
+export function floatGain(text) {
+  try {
+    if (document.documentElement.dataset.motion === 'off') return;
+    const chip = el('div', { class: 'float-gain', 'aria-hidden': 'true' }, text);
+    document.body.append(chip); setTimeout(() => chip.remove(), 1800);
+  } catch { /* decoration only */ }
+}
+export function levelUpBanner(level) {
+  try {
+    const b = el('div', { class: 'levelup', role: 'status' }, el('b', {}, `Level ${level}`), el('span', {}, levelTitle(level)), el('em', {}, 'You earned this.'));
+    document.body.append(b); setTimeout(() => b.remove(), 4600);
+  } catch { /* decoration only */ }
 }
 
 export function renderStyle(s, h) {
@@ -502,4 +577,22 @@ function reminderNodes(s, h) {
       el('p', {}, status),
       n.supported && n.permission === 'default' ? el('div', { class: 'actions' }, act('Allow notifications', h.onEnableNotifications, 'primary')) : null,
       el('p', { class: 'sub' }, 'Pick a reminder time when you create or edit a quest. Reminders appear while Life RPG is open or running in the background. For one that rings when the app is closed, use "Set phone alarm" (Android) or "Add to calendar" on the quest. Reminders stay quiet in Rest mode.'))];
+}
+
+// ---- Your profile (name and picture) and Appearance (motion) --------------------------------------------------
+function profileCardNodes(s, h) {
+  const p = s.profile;
+  const input = el('input', { class: 'nameinput', value: p.displayName, maxlength: '40', 'aria-label': 'Your name', autocomplete: 'off' });
+  const form = el('form', { class: 'profform', onsubmit: (e) => { e.preventDefault(); h.onSaveName(input.value); } },
+    el('div', { class: 'idrow' }, avatarNode(p, s.look, 72), el('div', { class: 'idtext' }, el('label', { class: 'lab' }, 'Your name', input))),
+    el('div', { class: 'actions' }, el('button', { class: 'sm primary', type: 'submit' }, 'Save name'), act('Change picture', h.onPickAvatar), p.avatar ? act('Remove picture', h.onRemoveAvatar) : null),
+    el('p', { class: 'sub' }, 'Your picture is cropped to a square and shrunk on this device, then synced with your account. Tap your picture on Home to come back here.'));
+  return [el('h2', {}, 'Your profile'), el('div', { class: 'acct' }, form),
+    el('h2', {}, 'Appearance'),
+    el('div', { class: 'acct' }, el('p', {}, 'Motion'),
+      el('div', { class: 'modes' }, ['full', 'calm', 'off'].map((k) => el('button', { 'aria-pressed': String((s.motion || 'full') === k), onclick: () => h.onMotion(k) }, { full: 'Full', calm: 'Calm', off: 'Off' }[k]))),
+      el('p', { class: 'sub' }, 'Full adds gentle animations as you progress. Calm keeps only soft fades. Off removes motion completely.'),
+      el('p', {}, 'Lite mode'),
+      el('div', { class: 'modes' }, ['auto', 'on', 'off'].map((k) => el('button', { 'aria-pressed': String((s.lite || 'auto') === k), onclick: () => h.onLite(k) }, { auto: 'Auto', on: 'On', off: 'Off' }[k]))),
+      el('p', { class: 'sub' }, 'Lite mode removes blur, glow and animation so the app stays quick on older phones. Auto turns it on by itself if the app ever fails to finish starting.'))];
 }
