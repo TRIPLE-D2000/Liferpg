@@ -6,6 +6,7 @@ import { questFromRow, rewardFromRow, completionFromRow, ledgerFromRow, redempti
   questToPayload, rewardToPayload, completionToPayload, ledgerToPayload, redemptionToPayload } from './syncOps.js';
 import { goldBalance, DEFAULT_ATTRIBUTES } from './gameLogic.js';
 import { itemById, SLOTS } from './cosmetics.js';
+import { resetStatus, limitMessage, RESET_COOLDOWN_DAYS } from './resetPolicy.js';
 
 const DATA = ['profile', 'attributes', 'quests', 'completions', 'currencyLedger', 'rewards', 'redemptions', 'cosmeticOwnership', 'equippedCosmetics', 'modeEvents', 'disciplineEvents', 'penalties'];
 const BLOCKING = ['pending', 'inflight', 'conflict'];
@@ -44,7 +45,7 @@ export function snapshotOps(state, { includeSettings = true } = {}) {
   const ops = []; const done = new Set();
   const op = (key, type, payload) => { if (!done.has(key)) { done.add(key); ops.push({ opId: key, type, payload }); } };
   const comp = new Map(state.completions.map((c) => [c.id, c])), red = new Map(state.redemptions.map((r) => [r.id, r]));
-  if (includeSettings) op('snap:settings', 'settings.update', { display_name: state.profile.displayName, difficulty_mode: state.profile.difficultyMode, weekly_target_days: state.profile.weeklyTargetDays, base_revision: state.profile.revision ?? 1 });
+  if (includeSettings) op('snap:settings', 'settings.update', { display_name: state.profile.displayName, difficulty_mode: state.profile.difficultyMode, weekly_target_days: state.profile.weeklyTargetDays, avatar: state.profile.avatar ?? null, base_revision: state.profile.revision ?? 1 });
   for (const r of state.rewards) op('snap:reward:' + r.id, 'reward.upsert', rewardToPayload(r, r.revision || 0));
   for (const q of state.quests) op('snap:quest:' + q.id, 'quest.upsert', questToPayload(q, q.revision || 0));
   const ledger = [...state.currencyLedger].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || b.amount - a.amount);
@@ -257,7 +258,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
       const r = await cloud.pull(gen, m.cursor || 0, 500);
       if (r.status === 'stale_generation') return { stale: true, changed, generation: r.generation };
       if (await applyChanges(r.changes)) changed = true;
-      await setMeta(db, { cursor: r.cursor, lastSyncAt: new Date().toISOString() });
+      await setMeta(db, { cursor: r.cursor, lastSyncAt: new Date().toISOString(), ...(r.last_reset_at ? { lastResetAt: r.last_reset_at } : {}) });
       if (!r.has_more) break;
     }
     return { stale: false, changed };
@@ -380,7 +381,7 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
   async function attention() {
     const ops = await allOps(), m = await getMeta(db);
     return { conflicts: ops.filter((o) => o.status === 'conflict'), failed: ops.filter((o) => o.status === 'failed'),
-      rejected: ops.filter((o) => o.status === 'rejected'), notices: m.notices || [], staleBackup: m.staleBackup || null, pending: ops.filter((o) => o.status === 'pending' || o.status === 'inflight').length };
+      rejected: ops.filter((o) => o.status === 'rejected'), notices: m.notices || [], staleBackup: m.staleBackup || null, lastResetAt: m.lastResetAt || null, pending: ops.filter((o) => o.status === 'pending' || o.status === 'inflight').length };
   }
   async function dismissNotice(id) { const m = await getMeta(db); await setMeta(db, { notices: (m.notices || []).filter((n) => n.id !== id) }); }
   async function retryFailed() {
@@ -456,12 +457,14 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
     try {
       for (let i = 0; i < 100 && running; i++) await new Promise((r) => setTimeout(r, 50));   // let an in-flight sync finish
       const m = await getMeta(db);
+      const limit = resetStatus(m.lastResetAt, Date.now());   // at most one reset every 30 days (the server enforces it too)
+      if (!limit.allowed) throw new ResetError('limit', limitMessage(limit.availableAt));
       let user = null;
       try { user = await auth.requireUser(); }
       catch (e) {   // an account is linked to this device: it must be verified, or the cloud copy would bring everything back
         if (m.linkedUserId) throw new ResetError(e.code === 'unauthorized' ? 'signin' : 'offline', e.code === 'unauthorized' ? 'Sign in to reset your account, so your other devices cannot bring old progress back.' : 'Reconnect to the internet to reset your account, so your other devices cannot bring old progress back.');
       }
-      if (!user) { await wipeLocal(null, {}); return { status: 'ok', scope: 'local' }; }   // never linked: nothing in the cloud to reset
+      if (!user) { await wipeLocal(null, {}); await setMeta(db, { lastResetAt: new Date().toISOString() }); return { status: 'ok', scope: 'local' }; }   // never linked: nothing in the cloud to reset
       const gen = await ensureGeneration(m).catch((e) => { throw isOffline(e) ? new ResetError('offline', 'Reconnect to the internet to reset your account.') : e; });
       let r;
       try { r = await cloud.reset(gen); }
@@ -471,7 +474,11 @@ export function createSync({ db, auth, cloud, onData = () => {}, debounceMs = 15
         throw e;
       }
       if (r.status === 'stale_generation') return { status: 'stale', generation: r.generation };   // changed elsewhere since this device last synced
-      await setMeta(db, { pendingWipe: { generation: r.generation, userId: user.id } });         // survives a crash between the two steps
+      if (r.status === 'too_soon') {                                                                // the server's clock says it is too soon: remember the date and stop
+        await setMeta(db, { lastResetAt: new Date(Date.parse(r.available_at) - RESET_COOLDOWN_DAYS * 86400000).toISOString() });
+        throw new ResetError('limit', limitMessage(r.available_at));
+      }
+      await setMeta(db, { pendingWipe: { generation: r.generation, userId: user.id }, lastResetAt: r.last_reset_at || new Date().toISOString() });         // survives a crash between the two steps
       try {
         if (hooks.beforeLocalWipe) await hooks.beforeLocalWipe();
         await wipeLocal(r.generation, { linkedUserId: user.id });
