@@ -4,6 +4,7 @@ import { itemById, SLOTS } from './cosmetics.js';
 import { settingsOf, validateDeadline, planFor, countRepeats, buildEvent, buildPenalty, detectDeadlineEvents, settlePenalties, allocateRecovery,
   clearCost, forgivenessAvailable, INTENSITIES, DEFAULT_TRIGGERS, DAY, HOUR } from './discipline.js';
 import { validateReminder } from './reminders.js';
+import { validateName, validateAvatar } from './profile.js';
 import { EFFORT_TIERS, QUEST_TYPES, MODES, DEFAULT_ATTRIBUTES, RECURRING, periodKeyFor, xpForTier, goldAwardFor, goldBalance, validateReward } from './gameLogic.js';
 
 export const DB_NAME = 'life_rpg';
@@ -126,7 +127,7 @@ export function openDatabase(name = DB_NAME) {
 }
 
 export const newProfile = (now) => ({
-  id: 'player_1', displayName: 'Player', totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now,
+  id: 'player_1', displayName: 'Player', avatar: null, totalXp: 0, difficultyMode: 'normal', weeklyTargetDays: 4, revision: 1, createdAt: now, updatedAt: now,
   disciplineEnabled: false, disciplineIntensity: 'standard', disciplineTriggers: { ...DEFAULT_TRIGGERS }, disciplineEnabledAt: null,
 });
 
@@ -265,6 +266,24 @@ export async function deleteQuest(db, id) {
   tx.objectStore('quests').delete(id);
   enqueueOp(tx, 'quest.delete', questToPayload(q, q.revision || 0));   // a tombstone for other devices; history is never deleted
   await txDone(tx);
+}
+
+// Name and picture. undefined = leave as is; avatar null = remove the picture. Both sync like any other setting.
+export async function setProfileDetails(db, { displayName, avatar } = {}) {
+  const name = displayName === undefined ? undefined : validateName(displayName);
+  const pic = avatar === undefined ? undefined : validateAvatar(avatar);
+  const tx = db.transaction(['profile', 'syncQueue'], 'readwrite');
+  const p = await wrap(tx.objectStore('profile').get('player_1'));
+  const fields = {};
+  if (name !== undefined && name !== p.displayName) { p.displayName = name; fields.display_name = name; }
+  if (pic !== undefined && pic !== (p.avatar ?? null)) { p.avatar = pic; fields.avatar = pic; }
+  if (Object.keys(fields).length) {
+    p.updatedAt = new Date().toISOString();
+    tx.objectStore('profile').put(p);
+    enqueueOp(tx, 'settings.update', settingsToPayload(fields, p.revision ?? 1));
+  }
+  await txDone(tx);
+  return p;
 }
 
 export async function setWeeklyTarget(db, days) {
@@ -649,7 +668,7 @@ const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export function upgradeBackup(b) {
   const d = b.data, fill = (list, defaults) => list.map((r) => (isObj(r) ? { ...defaults(r), ...r } : r));
   return {
-    profile: fill(d.profile, () => ({ weeklyTargetDays: 4, revision: 1, disciplineEnabled: false, disciplineIntensity: 'standard', disciplineTriggers: { ...DEFAULT_TRIGGERS }, disciplineEnabledAt: null })),
+    profile: fill(d.profile, () => ({ weeklyTargetDays: 4, revision: 1, avatar: null, disciplineEnabled: false, disciplineIntensity: 'standard', disciplineTriggers: { ...DEFAULT_TRIGGERS }, disciplineEnabledAt: null })),
     attributes: d.attributes,
     quests: fill(d.quests, (q) => ({ isGoldEligible: true, updatedAt: q.createdAt, revision: 0 })),
     completions: d.completions,
@@ -741,6 +760,7 @@ export function validateBackup(b) {
     if (c.goldAwarded > 0 && !d.currencyLedger.some((l) => l.relatedCompletionId === c.id && l.amount === c.goldAwarded)) bad('A completion is missing its Gold credit.');
   }
   if (typeof p.disciplineEnabled !== 'boolean' || !INTENSITIES[p.disciplineIntensity]) bad('Discipline settings are invalid.');
+  try { validateName(p.displayName); validateAvatar(p.avatar ?? null); } catch { bad('Profile name or picture is invalid.'); }
   const modeIds = new Set();
   for (const m of d.modeEvents) { if (!isObj(m) || !str(m.id) || modeIds.has(m.id) || !MODES.includes(m.mode) || !date(m.at)) bad('Mode history is invalid.'); modeIds.add(m.id); }
   const evIds = new Set();
@@ -799,3 +819,4 @@ export async function importData(db, text) {
   const data = validateBackup(parsed);
   await restoreInTransaction(db, data);
 }
+
