@@ -1,5 +1,5 @@
 // State coordination and event wiring.
-import { openDatabase, getState, setDiscipline, abandonQuest, evaluateDiscipline, acknowledgePenalty, clearPenaltyWithGold, forgivePenalty, markReminder, purchaseCosmetic, equipCosmetic, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
+import { openDatabase, getState, setProfileDetails, setDiscipline, abandonQuest, evaluateDiscipline, acknowledgePenalty, clearPenaltyWithGold, forgivePenalty, markReminder, purchaseCosmetic, equipCosmetic, createQuest, updateQuest, changeQuestStatus, deleteQuest, completeQuest, setDifficultyMode, setWeeklyTarget, exportData, importData, createReward, updateReward, setRewardActive, redeemReward, refundRedemption, DuplicateCompletionError } from './db.js';
 import { levelFromXp, localDayKey, goldAwardFor, goldBalance } from './gameLogic.js';
 import { settingsOf, INTENSITIES, DEADLINE_TYPES, planFor, countRepeats, describePenalty, restrictionsAt } from './discipline.js';
 import { dueReminders, nextOccurrenceMs, alarmIntentUrl, icsFor, SNOOZE_MS } from './reminders.js';
@@ -7,6 +7,7 @@ import { createAuth } from './auth.js';
 import { createSync, describeLink, ResetError } from './sync.js';
 import { createCloud } from './cloudDb.js';
 import { appearanceFor } from './cosmetics.js';
+import { processAvatar } from './profile.js';
 import * as ui from './ui.js';
 
 let db;
@@ -16,6 +17,7 @@ let authMode = 'signin', authBusy = false;
 let sync = null, setupBusy = false, setupDeclined = false, resetBusy = false;
 const syncUi = { status: 'signed_out', detail: '', attention: null };
 const inFlight = new Set();
+const store = { get(k) { try { return window.localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { window.localStorage.setItem(k, v); } catch { /* storage may be unavailable */ } } };
 const state = { styleCategory: 'wallpapers', look: null, screen: 'home', filter: 'all', showAnyway: false, expanded: new Set(), editId: null, editRewardId: null, data: null };
 const $ = (id) => document.getElementById(id);
 
@@ -33,14 +35,15 @@ function render() {
   const restr = restrictionsAt(state.data.penalties, Date.now());   // a temporary Discipline restriction can pause cosmetic effects (nothing is lost)
   const look = appearanceFor(state.data.equippedCosmetics, state.data.cosmeticOwnership.map((o) => o.itemId), { effectsOff: !!restr.cosmeticOffUntil });
   state.look = look; ui.applyAppearance(look);
-  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi, look, notifications: notifState() };
+  const s = { ...state.data, now: new Date(), account: auth.getState(), sync: syncUi, look, notifications: notifState(), motion: ui.getMotion(), lite: ui.getLite() };
   ui.renderSyncPill(syncUi.status, auth.getState().status);
   ui.renderHome(s, { filter: state.filter, showAnyway: state.showAnyway, expanded: state.expanded,
-    onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest, onAbandon, onCalendar, onAlarm, onReviewPenalty, isAndroid });
+    onFilter, onComplete, onNew, onEdit, onStatus, onDelete, onExpand, onToggleRest, onAbandon, onCalendar, onAlarm, onReviewPenalty, isAndroid, onEditProfile, onDismissWelcome, welcomeDay: store.get('liferpg.welcomeDay') });
   ui.renderStyle(s, { category: state.styleCategory, onCategory, onBuy, onEquip, onUnequip });
   ui.renderRewards(s, { onNewReward, onEditReward, onArchiveReward, onRestoreReward, onRedeem, onRefund });
-  ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup,
-    onIntensity, onTrigger, onDisciplineToggle, onReviewPenalty, onClearGold, onForgive, onAddRecovery, onEnableNotifications });
+  const typing = document.activeElement && document.activeElement.classList && document.activeElement.classList.contains('nameinput');   // never wipe a name being typed
+  if (!typing) ui.renderProfile(s, { onMode, onTarget, onExport, onImport, onSignOut, onOpenAuth, onSyncNow, onSetupSync, onResolve, onRetryFailed, onDismissNotice, onResetAccount, onDownloadStaleBackup, onDiscardStaleBackup,
+    onIntensity, onTrigger, onDisciplineToggle, onReviewPenalty, onClearGold, onForgive, onAddRecovery, onEnableNotifications, onSaveName, onPickAvatar, onRemoveAvatar, onMotion, onLite });
   ui.showScreen(state.screen);
 }
 const guard = (fn) => async (...a) => { try { await fn(...a); } catch (e) { ui.toast(e.message || 'Something went wrong.', true); } };
@@ -63,6 +66,8 @@ const onComplete = guard(async (q) => {
   const after = levelFromXp(state.data.profile.totalXp);
   const earned = `+${done.xpAwarded} XP${done.goldAwarded ? `, +${done.goldAwarded} Gold` : ''}`;
   ui.toast(after > before ? `Level up! You reached level ${after}. ${earned}` : `${earned} earned.`);
+  ui.floatGain(`+${done.xpAwarded} XP${done.goldAwarded ? `   +${done.goldAwarded} Gold` : ''}`);
+  if (after > before) ui.levelUpBanner(after);
   const look = state.look;   // optional cosmetic effects (visual only)
   if (look) { if (look.fx.complete) ui.playEffect(look.fx.complete); if (after > before && look.fx.levelup) ui.playEffect(look.fx.levelup); if (look.fx.sound) ui.playEffect(look.fx.sound); }
 });
@@ -215,7 +220,7 @@ const onAlarm = guard(async (q) => {
   const next = nextOccurrenceMs(q.reminder, Date.now());
   if (next === null) { ui.toast('That reminder time has already passed.', true); return; }
   const d = new Date(next);
-  ui.toast('Opening your Clock app. If nothing opens, use Add to calendar instead.');
+  ui.toast(`Opening your Clock app. If nothing opens, set an alarm for ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')} yourself, or use Add to calendar.`);
   location.href = alarmIntentUrl({ hour: d.getHours(), minute: d.getMinutes(), label: q.title });
 });
 async function promptReminder(rem) {
@@ -247,6 +252,19 @@ function tick() {
     if (r.created.length && state.data.profile.difficultyMode !== 'rest') ui.toast('You have a discipline notice to review. Nothing happens until you read it.');
   })().catch(() => { /* the app keeps working; the next tick tries again */ }).finally(() => { ticking = false; });
 }
+
+// ---- Profile, welcome and motion
+const onSaveName = guard(async (name) => {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  await setProfileDetails(db, { displayName: name });
+  await refresh(); ui.toast('Name saved.');
+});
+const onPickAvatar = () => $('avatar-file').click();
+const onRemoveAvatar = guard(async () => { await setProfileDetails(db, { avatar: null }); await refresh(); ui.toast('Picture removed.'); });
+const onMotion = (m) => { ui.setMotion(m); render(); };
+const onLite = (v) => { ui.setLite(v); render(); ui.toast(v === 'on' ? 'Lite mode is on.' : v === 'off' ? 'Lite mode is off.' : 'Lite mode is automatic.'); };
+const onDismissWelcome = () => { store.set('liferpg.welcomeDay', localDayKey()); render(); };
+const onEditProfile = () => { state.screen = 'profile'; render(); setTimeout(() => { const i = document.querySelector('.nameinput'); if (i) i.focus(); }, 50); };
 
 // ---- Style (cosmetics)
 function onCategory(c) { state.styleCategory = c; render(); }
@@ -427,6 +445,7 @@ const onExport = guard(async () => {
 const onImport = () => $('import-file').click();
 
 async function init() {
+  ui.setMotion(ui.getMotion());
   ui.fillQuestForm();
   document.querySelectorAll('.tabs button').forEach((b) => b.addEventListener('click', () => { state.screen = b.dataset.screen; render(); }));
 
@@ -445,6 +464,14 @@ async function init() {
     else { await createQuest(db, fields); await refresh(); ui.toast('Quest created.'); }
   }));
 
+  $('avatar-file').addEventListener('change', guard(async () => {
+    const input = $('avatar-file'), file = input.files && input.files[0];
+    input.value = '';
+    if (!file) return;
+    const processor = globalThis.__LIFE_RPG_AVATAR_PROCESSOR__ || processAvatar;   // SEAM: tests replace the image-shrinking step (it needs a real browser canvas)
+    await setProfileDetails(db, { avatar: await processor(file) });
+    await refresh(); ui.toast('Profile picture updated.');
+  }));
   $('reset-form').addEventListener('submit', submitReset);
   $('reset-form').elements.confirm.addEventListener('input', (e) => { $('reset-confirm').disabled = resetBusy || e.target.value !== 'RESET'; });
   $('reset-backup').addEventListener('click', async () => { await onExport(); ui.setResetBackupNote('Backup downloaded. You can continue.'); });
@@ -498,5 +525,8 @@ async function init() {
   }
   catch (e) { ui.toast('Storage is unavailable in this browser: ' + e.message, true); }
   auth.init().catch(() => {}); // never blocks or breaks the app
+  try { window.localStorage.setItem('liferpg.booting', '0'); } catch { /* ignore */ }     // the app started: the next start is a normal one
+  clearTimeout(window.__bootTimer); const bh = document.getElementById('boot-help'); if (bh) bh.hidden = true;
+  if (document.documentElement.getAttribute('data-auto-lite') === '1') ui.toast('Lite mode turned on because the last start did not finish. You can change it in Profile, Appearance.');
 }
 init();
